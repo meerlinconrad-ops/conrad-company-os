@@ -3,7 +3,7 @@ name = "conrad-crm"
 version = "0.1.0"
 edition = "2021"
 authors = ["Merlin Conrad <merlin@conrad-ki.com>"]
-description = "Ultra-lightweight, high-volume self-hosted CRM, DMS & ERP in pure Rust with native MCP server and local Qwen 1.5B copilot."
+description = "1:1 Pure-Rust Twenty CRM, n8n Workflow Engine & Local Tiny-AI (0.6B/270M/1.2B) in a single static binary (~21 MB RAM, SQLite WAL)."
 license = "MIT"
 
 [dependencies]

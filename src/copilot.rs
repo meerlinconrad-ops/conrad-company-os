@@ -16,10 +16,13 @@ pub struct CopilotEngine {
 
 impl CopilotEngine {
     pub fn new(mcp: Arc<McpServer>) -> Self {
-        let ollama_url = std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://localhost:11434".to_string());
-        let model_name = std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:1.5b".to_string());
+        let ollama_url = std::env::var("OLLAMA_HOST")
+            .or_else(|_| std::env::var("OLLAMA_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+        let model_name = std::env::var("OLLAMA_MODEL")
+            .unwrap_or_else(|_| "conrad-n8n-agent:0.6b".to_string());
         let client = Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_default();
 
@@ -36,11 +39,14 @@ impl CopilotEngine {
         let mode = req.mode.as_deref().unwrap_or("user");
         let actor = format!("AI-Copilot ({})", mode);
 
-        // 1. Try local Ollama Qwen 1.5B instance
-        let resp = if let Ok(ollama_res) = self.call_ollama(prompt, mode).await {
+        // 1. Try local M1 Max Mac tunnel (Qwen 35B)
+        let resp = if let Ok(mac_res) = self.call_mac_tunnel(prompt, mode).await {
+            mac_res
+        // 2. Try local Ollama Qwen 1.5B instance
+        } else if let Ok(ollama_res) = self.call_ollama(prompt, mode).await {
             ollama_res
         } else {
-            // 2. Intelligent local fallback engine if Ollama is not yet started
+            // 3. Intelligent local fallback engine if Ollama is not yet started
             self.heuristic_fallback(prompt, mode)?
         };
 
@@ -56,8 +62,8 @@ impl CopilotEngine {
         Ok(resp)
     }
 
-    async fn call_ollama(&self, user_prompt: &str, mode: &str) -> Result<CopilotResponse> {
-        let endpoint = format!("{}/api/generate", self.ollama_url);
+    async fn call_mac_tunnel(&self, user_prompt: &str, mode: &str) -> Result<CopilotResponse> {
+        let endpoint = "http://127.0.0.1:12350/v1/chat/completions";
         let tools_schema = self.mcp.get_tools_definition();
 
         let system_instruction = if mode == "admin" {
@@ -85,14 +91,106 @@ impl CopilotEngine {
             )
         };
 
-        let full_prompt = format!("System: {}\n\nUser: {}", system_instruction, user_prompt);
+        let body = json!({
+            "model": "mtplx-qwen36-35b-a3b-abliterated",
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_prompt}
+            ],
+            "temperature": 0.2
+        });
+
+        let res = self.client.post(endpoint).json(&body).send().await?;
+        if !res.status().is_success() {
+            anyhow::bail!("Mac tunnel error status: {}", res.status());
+        }
+
+        let json_resp: Value = res.json().await?;
+        let raw_text = json_resp
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let mut actions = Vec::new();
+        let mut final_reply = raw_text.to_string();
+        let mut navigate_to = None;
+        let mut ui_mutations = None;
+
+        if let Some(tool_call) = self.extract_tool_call(raw_text) {
+            if let Some(nav) = tool_call.get("navigate_to").and_then(|v| v.as_str()) {
+                navigate_to = Some(nav.to_string());
+            }
+
+            if let Some(mutations) = tool_call.get("mutation") {
+                ui_mutations = Some(mutations.clone());
+            }
+
+            let tool_name = tool_call.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let tool_args = tool_call.get("args").unwrap_or(&Value::Null);
+
+            if !tool_name.is_empty() {
+                match self.mcp.execute_tool(tool_name, tool_args) {
+                    Ok(result) => {
+                        actions.push(format!("Tool '{}' erfolgreich ausgeführt", tool_name));
+                        final_reply = format!("✅ Aktion ausgeführt: {}\n\n{}", tool_name, serde_json::to_string_pretty(&result).unwrap_or_default());
+                    }
+                    Err(err) => {
+                        actions.push(format!("Tool-Fehler bei '{}': {}", tool_name, err));
+                        final_reply = format!("⚠️ Konnte Aktion nicht vollständig ausführen: {}", err);
+                    }
+                }
+            }
+        }
+
+        Ok(CopilotResponse {
+            reply: final_reply,
+            actions_performed: actions,
+            model_used: "Qwen 2.5 35B (MacBook M1 Max)".to_string(),
+            navigate_to,
+            ui_mutations,
+        })
+    }
+
+    async fn call_ollama(&self, user_prompt: &str, mode: &str) -> Result<CopilotResponse> {
+        let endpoint = format!("{}/api/chat", self.ollama_url);
+        let tools_schema = self.mcp.get_tools_definition();
+
+        let system_instruction = if mode == "admin" {
+            format!(
+                "Du bist der System-Architekt & Admin-Copilot für das Conrad Company OS.\n\
+                 Im Admin-Modus passt du das Layout, die Themes, Module und Plugins an.\n\
+                 Du hast Zugriff auf alle MCP Tools:\n{}\n\n\
+                 Regeln:\n\
+                 1. Antworte auf Deutsch, präzise und lösungsorientiert.\n\
+                 2. Wenn eine System- oder UI-Änderung gewünscht ist, gib ein JSON mit 'action' oder 'mutation' aus.\n\
+                 3. Wenn der Benutzer navigieren möchte, gib {{\"navigate_to\": \"VIEW_NAME\"}} an.",
+                serde_json::to_string_pretty(&tools_schema).unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Du bist der operative KI-Assistent für das Conrad Company OS.\n\
+                 Im User-Modus hilfst du dem Benutzer bei der täglichen Arbeit: Kunden anlegen, Rechnungen erstellen, Termine planen und navigieren.\n\
+                 Du hast Zugriff auf folgende MCP Tools:\n{}\n\n\
+                 Regeln:\n\
+                 1. Antworte immer auf Deutsch, professionell und hilfreich.\n\
+                 2. Wenn der Benutzer eine Aktion anfordert, gib GENAU ein JSON-Codeblock aus im Format:\n\
+                 ```json\n{{\"action\": \"TOOL_NAME\", \"args\": {{...}}}}\n```\n\
+                 3. Wenn der Benutzer wohin navigieren will, gib an: {{\"navigate_to\": \"VIEW_NAME\"}}.",
+                serde_json::to_string_pretty(&tools_schema).unwrap_or_default()
+            )
+        };
 
         let body = json!({
             "model": self.model_name,
-            "prompt": full_prompt,
             "stream": false,
+            "think": false,
+            "messages": [
+                { "role": "system", "content": system_instruction },
+                { "role": "user", "content": user_prompt }
+            ],
             "options": {
-                "temperature": 0.2
+                "temperature": 0.1,
+                "num_ctx": 4096
             }
         });
 
@@ -102,7 +200,13 @@ impl CopilotEngine {
         }
 
         let json_resp: Value = res.json().await?;
-        let raw_text = json_resp.get("response").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_content = json_resp
+            .pointer("/message/content")
+            .or_else(|| json_resp.get("response"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let stripped = crate::twenty::strip_think_tags(raw_content);
+        let raw_text = stripped.as_str();
 
         let mut actions = Vec::new();
         let mut final_reply = raw_text.to_string();

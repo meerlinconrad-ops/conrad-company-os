@@ -4,4 +4,8 @@
 *.db-journal
 *.db-wal
 *.db-shm
+.env
+.env.*
+vault/
+backups/
 .DS_Store

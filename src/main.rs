@@ -8,10 +8,13 @@ mod hubspot;
 mod mcp;
 mod models;
 mod ui;
+mod ui_twenty_n8n;
+mod n8n_engine;
+mod twenty;
 mod zugferd;
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{Multipart, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -75,8 +78,8 @@ impl GovernorRateLimiter {
 }
 
 #[derive(Clone)]
-struct AppState {
-    db: Database,
+pub(crate) struct AppState {
+    pub(crate) db: Database,
     mcp: Arc<McpServer>,
     copilot: Arc<CopilotEngine>,
     rate_limiter: Arc<GovernorRateLimiter>,
@@ -176,6 +179,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Initializing Conrad CRM SQLite database at: {}", db_path);
 
     let db = Database::new(&db_path)?;
+    twenty::init_and_seed_twenty(&db)?;
+    n8n_engine::init_and_sync_n8n(&db)?;
     spawn_imap_sync_worker(db.clone());
 
     let mcp = Arc::new(McpServer::new(db.clone()));
@@ -190,7 +195,48 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = Router::new()
-        .route("/", get(dashboard_ui_handler))
+        .route("/", get(twenty_ui_handler))
+        .route("/twenty", get(twenty_ui_handler))
+        .route("/n8n", get(n8n_ui_handler))
+        .route("/showcase", get(showcase_ui_handler))
+        .route("/legacy-erp", get(dashboard_ui_handler))
+        // Authentic Twenty CRM GraphQL & REST API
+        .route("/graphql", post(twenty::graphql_handler))
+        .route("/api/twenty/graphql", post(twenty::graphql_handler))
+        .route("/api/twenty/stats", get(twenty::get_stats_handler))
+        .route("/api/showcase/metrics", get(twenty::showcase_metrics_handler))
+        .route("/api/twenty/metadata", get(twenty::get_metadata_handler))
+        .route("/api/twenty/sync-sql", post(twenty::sync_sql_handler))
+        .route("/api/twenty/timeline", get(twenty::record_timeline_handler))
+        .route("/api/twenty/agent", post(twenty::twenty_agent_handler))
+        .route("/api/twenty/companies", get(twenty::list_companies_handler).post(twenty::create_company_handler))
+        .route("/api/twenty/companies/:id", get(twenty::get_company_handler).patch(twenty::update_company_handler).delete(twenty::delete_company_handler))
+        .route("/rest/companies", get(twenty::list_companies_handler).post(twenty::create_company_handler))
+        .route("/rest/companies/:id", get(twenty::get_company_handler).patch(twenty::update_company_handler).delete(twenty::delete_company_handler))
+        .route("/api/twenty/people", get(twenty::list_people_handler).post(twenty::create_person_handler))
+        .route("/api/twenty/people/:id", patch(twenty::update_person_handler).delete(twenty::delete_person_handler))
+        .route("/rest/people", get(twenty::list_people_handler).post(twenty::create_person_handler))
+        .route("/rest/people/:id", patch(twenty::update_person_handler).delete(twenty::delete_person_handler))
+        .route("/api/twenty/opportunities", get(twenty::list_opportunities_handler).post(twenty::create_opportunity_handler))
+        .route("/api/twenty/opportunities/:id", patch(twenty::update_opportunity_handler).delete(twenty::delete_opportunity_handler))
+        .route("/rest/opportunities", get(twenty::list_opportunities_handler).post(twenty::create_opportunity_handler))
+        .route("/rest/opportunities/:id", patch(twenty::update_opportunity_handler).delete(twenty::delete_opportunity_handler))
+        .route("/api/twenty/notes", get(twenty::list_notes_handler).post(twenty::create_note_handler))
+        .route("/api/twenty/notes/:id", patch(twenty::update_note_handler).delete(twenty::delete_note_handler))
+        .route("/rest/notes", get(twenty::list_notes_handler).post(twenty::create_note_handler))
+        .route("/api/twenty/tasks", get(twenty::list_tasks_handler).post(twenty::create_task_handler))
+        .route("/api/twenty/tasks/:id", patch(twenty::update_task_handler).delete(twenty::delete_task_handler))
+        .route("/rest/tasks", get(twenty::list_tasks_handler).post(twenty::create_task_handler))
+        // Pure-Rust n8n Engine & Webhook Dispatcher
+        .route("/api/n8n/workflows", get(n8n_engine::list_workflows_handler).post(n8n_engine::create_workflow_handler))
+        .route("/api/n8n/workflows/:id", get(n8n_engine::get_workflow_handler).put(n8n_engine::update_workflow_handler).patch(n8n_engine::update_workflow_handler).delete(n8n_engine::delete_workflow_handler))
+        .route("/api/n8n/workflows/:id/duplicate", post(n8n_engine::duplicate_workflow_handler))
+        .route("/api/n8n/workflows/:id/toggle", post(n8n_engine::toggle_workflow_handler))
+        .route("/api/n8n/workflows/:id/execute", post(n8n_engine::execute_workflow_handler))
+        .route("/api/n8n/workflows/:id/execute-node", post(n8n_engine::execute_single_node_handler))
+        .route("/api/n8n/executions", get(n8n_engine::list_executions_handler))
+        .route("/api/n8n/sync-sqlite", post(n8n_engine::sync_sqlite_handler))
+        .route("/webhook-rust/*path", post(n8n_engine::webhook_dispatch_handler).get(n8n_engine::webhook_dispatch_handler))
         .route("/health", get(health_handler))
         .route("/manifest.json", get(pwa_manifest_handler))
         .route("/sw.js", get(pwa_service_worker_handler))
@@ -200,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/bookings/:slug", post(create_booking_handler))
         .route("/api/webhooks/whatsapp", post(whatsapp_webhook_handler))
         .route("/api/webhooks/email", post(email_inbound_webhook_handler))
+        .route("/api/webhooks/incoming/:slug", post(generic_inbound_webhook_handler))
         .route("/api/workflows", get(list_workflows_handler).post(create_workflow_handler))
         .route("/api/workflows/:id/toggle", patch(toggle_workflow_handler))
         .route("/api/tasks", get(list_tasks_handler).post(create_task_handler))
@@ -232,6 +279,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/import/hubspot/deals", post(import_hubspot_deals_handler))
         .route("/api/consulting/savings-report", get(consulting_savings_report_handler))
         .route("/api/documents", get(list_documents_handler).post(create_document_handler))
+        .route("/api/documents/upload", post(upload_document_multipart_handler))
+        .route("/api/documents/:id/file", get(get_document_file_handler))
+        .route("/api/documents/search", get(search_documents_handler))
         .route("/api/custom-fields", get(list_custom_fields_handler).post(add_custom_field_handler))
         .route("/api/settings", get(get_settings_handler).post(update_setting_handler))
         .layer(middleware::from_fn_with_state(
@@ -297,6 +347,18 @@ async fn pwa_manifest_handler() -> impl IntoResponse {
         ]
     });
     (StatusCode::OK, headers, Json(manifest))
+}
+
+async fn twenty_ui_handler() -> impl IntoResponse {
+    Html(ui_twenty_n8n::render_twenty_crm_html())
+}
+
+async fn n8n_ui_handler() -> impl IntoResponse {
+    Html(ui_twenty_n8n::render_n8n_studio_html())
+}
+
+async fn showcase_ui_handler() -> impl IntoResponse {
+    Html(ui_twenty_n8n::render_showcase_html())
 }
 
 async fn pwa_service_worker_handler() -> impl IntoResponse {
@@ -470,6 +532,45 @@ async fn email_inbound_webhook_handler(
             .into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
     }
+}
+
+async fn generic_inbound_webhook_handler(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let now = Utc::now();
+    let details = format!("Inbound Webhook [{}]: {}", slug, serde_json::to_string(&payload).unwrap_or_default());
+    let _ = state.mcp.log_ai_audit(&details, "Webhook-Runner");
+
+    // Auto-create lead or contact if email is present
+    let email = payload.get("email").and_then(|v| v.as_str());
+    let name = payload.get("name").or_else(|| payload.get("full_name")).and_then(|v| v.as_str());
+    let company = payload.get("company").or_else(|| payload.get("organization")).and_then(|v| v.as_str());
+    let phone = payload.get("phone").and_then(|v| v.as_str());
+
+    let mut contact_id = None;
+    if let Some(e) = email {
+        let contact_name = name.unwrap_or("Neuer Webhook-Lead");
+        let new_contact = NewContact {
+            name: contact_name.to_string(),
+            email: Some(e.to_string()),
+            phone: phone.map(String::from),
+            company: company.map(String::from),
+            status: Some("lead".to_string()),
+            tags: Some(format!("webhook,{}", slug)),
+        };
+        if let Ok(c) = state.db.create_contact(new_contact) {
+            contact_id = Some(c.id);
+        }
+    }
+
+    (StatusCode::OK, Json(json!({
+        "status": "success",
+        "slug": slug,
+        "contact_id": contact_id,
+        "received_at": now.to_rfc3339()
+    }))).into_response()
 }
 
 async fn list_workflows_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -660,6 +761,140 @@ async fn create_document_handler(
     match state.db.add_document(payload) {
         Ok(doc) => (StatusCode::CREATED, Json(serde_json::to_value(doc).unwrap())).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn upload_document_multipart_handler(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let mut file_bytes: Vec<u8> = Vec::new();
+    let mut filename = "document.pdf".to_string();
+    let mut mime_type = "application/pdf".to_string();
+    let mut title = String::new();
+    let mut category = "general".to_string();
+    let mut tags = "upload, dms".to_string();
+    let mut contact_id: Option<String> = None;
+    let mut invoice_id: Option<String> = None;
+    let mut extracted_text: Option<String> = None;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let field_name = field.name().unwrap_or("").to_string();
+        if field_name == "file" {
+            if let Some(fn_val) = field.file_name() {
+                filename = fn_val.to_string();
+            }
+            if let Some(ct) = field.content_type() {
+                mime_type = ct.to_string();
+            }
+            if let Ok(bytes) = field.bytes().await {
+                file_bytes = bytes.to_vec();
+            }
+        } else if let Ok(val) = field.text().await {
+            match field_name.as_str() {
+                "title" => title = val,
+                "category" => category = val,
+                "tags" => tags = val,
+                "contact_id" => if !val.is_empty() { contact_id = Some(val); },
+                "invoice_id" => if !val.is_empty() { invoice_id = Some(val); },
+                "extracted_text" => if !val.is_empty() { extracted_text = Some(val); },
+                _ => {}
+            }
+        }
+    }
+
+    if file_bytes.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Keine Datei im Multipart-Upload gefunden").into_response();
+    }
+
+    if title.is_empty() {
+        title = filename.clone();
+    }
+
+    let safe_cat = category.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>();
+    let vault_dir = std::path::Path::new("/opt/conrad-os/vault").join(if safe_cat.is_empty() { "general" } else { &safe_cat });
+    let _ = std::fs::create_dir_all(&vault_dir);
+
+    let doc_id = uuid::Uuid::new_v4().to_string();
+    let clean_fname = format!("{}_{}", &doc_id[0..8], filename.replace(' ', "_"));
+    let target_path = vault_dir.join(&clean_fname);
+
+    if let Err(e) = std::fs::write(&target_path, &file_bytes) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Speichern fehlgeschlagen: {}", e)).into_response();
+    }
+
+    let file_size_bytes = file_bytes.len() as i64;
+    let file_path_str = target_path.to_string_lossy().to_string();
+
+    let new_doc = NewDocument {
+        contact_id,
+        invoice_id,
+        title,
+        filename,
+        file_path: file_path_str,
+        file_size_bytes,
+        mime_type,
+        category: Some(category),
+        tags: Some(tags),
+        extracted_text,
+    };
+
+    match state.db.add_document(new_doc) {
+        Ok(doc) => (StatusCode::CREATED, Json(serde_json::to_value(doc).unwrap())).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn get_document_file_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.get_document(&id) {
+        Ok(Some(doc)) => {
+            let path = std::path::Path::new(&doc.file_path);
+            if !path.exists() {
+                return (StatusCode::NOT_FOUND, "Datei auf Server nicht gefunden").into_response();
+            }
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let mut headers = HeaderMap::new();
+                    let content_type = HeaderValue::from_str(&doc.mime_type)
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+                    headers.insert(header::CONTENT_TYPE, content_type);
+                    let disposition = format!("inline; filename=\"{}\"", doc.filename.replace('"', "_"));
+                    if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
+                        headers.insert(header::CONTENT_DISPOSITION, disp_val);
+                    }
+                    (StatusCode::OK, headers, bytes).into_response()
+                }
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Lesefehler: {}", e)).into_response(),
+            }
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "Dokument-Eintrag nicht gefunden").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchDocQuery {
+    q: Option<String>,
+}
+
+async fn search_documents_handler(
+    State(state): State<AppState>,
+    Query(query): Query<SearchDocQuery>,
+) -> impl IntoResponse {
+    let q = query.q.unwrap_or_default();
+    if q.trim().is_empty() {
+        match state.db.list_documents() {
+            Ok(docs) => (StatusCode::OK, Json(serde_json::to_value(docs).unwrap())).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    } else {
+        match state.db.search_documents(&q) {
+            Ok(docs) => (StatusCode::OK, Json(serde_json::to_value(docs).unwrap())).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use anyhow::Result;
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -27,6 +27,10 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     pub fn new(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
 
@@ -1784,6 +1788,65 @@ impl Database {
 
         let docs = stmt
             .query_map([], |row| {
+                let c_str: String = row.get(11)?;
+                Ok(DocumentMeta {
+                    id: row.get(0)?,
+                    contact_id: row.get(1)?,
+                    invoice_id: row.get(2)?,
+                    title: row.get(3)?,
+                    filename: row.get(4)?,
+                    file_path: row.get(5)?,
+                    file_size_bytes: row.get(6)?,
+                    mime_type: row.get(7)?,
+                    category: row.get(8)?,
+                    tags: row.get(9)?,
+                    extracted_text: row.get(10)?,
+                    created_at: chrono::DateTime::parse_from_rfc3339(&c_str).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(docs)
+    }
+
+    pub fn get_document(&self, id: &str) -> Result<Option<DocumentMeta>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, contact_id, invoice_id, title, filename, file_path, file_size_bytes, mime_type, category, tags, extracted_text, created_at
+             FROM documents WHERE id = ?1 LIMIT 1",
+        )?;
+        let doc = stmt.query_row(params![id], |row| {
+            let c_str: String = row.get(11)?;
+            Ok(DocumentMeta {
+                id: row.get(0)?,
+                contact_id: row.get(1)?,
+                invoice_id: row.get(2)?,
+                title: row.get(3)?,
+                filename: row.get(4)?,
+                file_path: row.get(5)?,
+                file_size_bytes: row.get(6)?,
+                mime_type: row.get(7)?,
+                category: row.get(8)?,
+                tags: row.get(9)?,
+                extracted_text: row.get(10)?,
+                created_at: chrono::DateTime::parse_from_rfc3339(&c_str).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+            })
+        }).optional()?;
+        Ok(doc)
+    }
+
+    pub fn search_documents(&self, query: &str) -> Result<Vec<DocumentMeta>> {
+        let q_pattern = format!("%{}%", query.trim());
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, contact_id, invoice_id, title, filename, file_path, file_size_bytes, mime_type, category, tags, extracted_text, created_at
+             FROM documents
+             WHERE title LIKE ?1 OR tags LIKE ?1 OR category LIKE ?1 OR extracted_text LIKE ?1
+             ORDER BY created_at DESC",
+        )?;
+
+        let docs = stmt
+            .query_map(params![q_pattern], |row| {
                 let c_str: String = row.get(11)?;
                 Ok(DocumentMeta {
                     id: row.get(0)?,

@@ -1,64 +1,64 @@
-# ⚡ Conrad OS — High-Volume Pure Rust CRM, DMS & ERP with Local Qwen 1.5B
+# 🦀 Conrad OS — 1:1 Twenty CRM & n8n Engine in Pure Rust + Tiny-AI
 
-Ein schlüsselfertiges, operatives All-in-One-System für mittelständische Betriebe, Handwerksunternehmen und Agenturen — geschrieben zu **100 % in Rust**. Entwickelt von Grund auf nach Prinzipien der Software-Architektur und betriebswirtschaftlichen Steuerung.
-
----
-
-## 🏛️ Architektur & Kernprinzipien
-
-```
-+-----------------------------------------------------------------------------------+
-|                           CONRAD OS ARCHITEKTUR                                   |
-+-----------------------------------------------------------------------------------+
-|  📱 FRONTEND LAYER (HTML5 / Modern Dark CSS / Single-Page-App im Binary)          |
-|  - Betriebs-Cockpit (MRR, Pipeline-Wert, Cashflow, Offene Rechnungen)              |
-|  - Kontakte & Leads (CRM Timeline mit E-Mail & WhatsApp Interaktionen)            |
-|  - Vertriebs-Pipeline (4-Phasen Kanban: Discovery -> Angebot -> Deal -> Gewonnen)  |
-|  - Faktura & ERP (Angebote, Rechnungen mit 19% MwSt., Revisionsablage)            |
-|  - DMS Dokumentenablage & Volltext-Indizierung                                    |
-+-----------------------------------------+-----------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-|  ⚡ APPLICATION & MCP LAYER (Axum 0.7 + Tokio + Model Context Protocol)           |
-|  - POST /mcp : Offener JSON-RPC 2.0 Endpunkt für Claude, Antigravity, Hermes      |
-|  - POST /api/copilot/chat : Autonomer Agent-Loop mit lokalem Qwen 2.5 1.5B        |
-|  - Dynamische Custom Fields : Schema-Erweiterung zur Laufzeit durch KI            |
-+-----------------------------------------+-----------------------------------------+
-                                          |
-                                          v
-+-----------------------------------------------------------------------------------+
-|  💾 STORAGE & ENGINE (SQLite WAL Mode + Embedded DMS File Store)                  |
-|  - Sub-Millisekunden Latenzen (< 0.5 ms pro Query)                                |
-|  - Speicherbedarf: ~28 MB RAM im Leerlauf (10x sparsamer als Electron/Node.js)    |
-|  - Single Binary Deployment (Keine externen Datenbankserver zwingend nötig)       |
-+-----------------------------------------------------------------------------------+
-```
+**5.000 €/Monat Cloud- & SaaS-Stack ersetzt durch einen <20 €/Monat Server in 100 % Pure Rust.**  
+Single Static Binary (`conrad-crm`, ~`14 MB`), **~`21,3 MB` VmRSS RAM** im laufenden Betrieb, **SQLite WAL** und nachtrainierte lokale **Tiny-AI-Modelle** (`conrad-n8n-agent:0.6b`, `conrad-gemma:270m`, `conrad-lfm2:1.2b`, `conrad-n8n-agent:1.7b`) via Ollama (`127.0.0.1:11434`).
 
 ---
 
-## 🤖 Integrierter KI-Copilot (Qwen 1.5B via MCP)
+## 🎯 Warum Pure Rust statt Node.js / Docker-Zoo?
 
-Das CRM verbindet sich direkt mit einer lokalen Instanz von **Qwen 2.5 1.5B** (über Ollama). Der Copilot hat volle Autonomie über das System mittels MCP:
-
-### Verfügbare MCP Tools
-1. `crm_search_contacts`: Intelligente Volltextsuche über Kontakte, Firmen und Tags.
-2. `crm_create_contact`: Erstellt neue Kontakte und Leads.
-3. `crm_create_deal`: Erstellt Vertriebsvorgänge und berechnet Pipeline-Volumen.
-4. `crm_update_deal_stage`: Verschiebt Deals entlang der Pipeline-Phasen.
-5. `erp_create_invoice`: Generiert Rechnungen mit automatischer MwSt.-Berechnung.
-6. `erp_get_cashflow_stats`: Liefert sofortige Finanz- und Betriebskennzahlen.
-7. `crm_log_interaction`: Dokumentiert E-Mails, WhatsApp-Nachrichten und Telefonate.
-8. `crm_add_custom_field`: **Selbst-Anpassung:** Die KI kann auf Zuruf neue Felder im CRM anlegen!
+| Komponente | Klassischer Stack (~5.000 €/Monat) | Conrad OS Pure-Rust Stack (<20 €/Monat) |
+|---|---|---|
+| **CRM** | Salesforce / HubSpot / Node Twenty CRM | **1:1 Twenty CRM** (`/twenty`, `/api/twenty/*`, `/graphql`) |
+| **Workflows** | Zapier Enterprise / Make / n8n Cloud | **1:1 n8n Engine & Editor-UI** (`/n8n`, `/api/n8n/*`, `/webhook-rust/*`) |
+| **KI & Tool Calling** | OpenAI / Claude Team + Cloud-APIs | **Lokales Ollama** (`0.6B ORPO`, `270M Gemma`, `1.2B LFM2.5`, `1.7B ORPO`) |
+| **Datenbank & Hosting** | Managed Postgres + Redis + K8s | **1x Hetzner VPS (<20 €)** + **SQLite WAL** (`conrad_os.db`) |
 
 ---
 
-## 🚀 1-Klick Installation & Schnellstart
+## 🧩 1. 1:1 Twenty CRM in Pure Rust (`/twenty` · `/graphql` · `/api/twenty/*`)
 
-### Bare-Metal / Lokal (Mac & Linux)
+Vollständige Pure-Rust-Implementierung in `src/twenty.rs` & `src/ui_twenty_n8n.rs`:
+
+- **Workspace Navigation & Views:** `220px` `WorkspaceNavigationDrawer` mit Workspace-Wechsel (`Conrad KI` / `Pala Marketing`), `Favorites` (`All Companies`, `ICP Companies`, `By Stage`, `My Tasks`), `Objects` (`Companies`, `People`, `Opportunities`, `Tasks`, `Notes`, `Workflows`).
+- **Spreadsheet `RecordTable`:** Sticky Name-Spalte mit Expand `[⤢]`, Domain-Pills, Avatar-Badges, Zell-Fokusrahmen, Doppelklick-Inline-Editing (`PATCH /api/twenty/*`), serverseitigem Sortieren (`sort=arr_desc`), Live-Filterung und **Bottom-Aggregate-Zeile** (`Count all`, `Percent not empty`, `Sum €`, `Count true`).
+- **Drag-&-Drop Kanban:** `By Stage` (`NEW`, `SCREENING`, `MEETING`, `PROPOSAL`, `CUSTOMER`) und `By Status` mit Live-Summen pro Spalte.
+- **`RightDrawer` Record Show Page:** Editierbare Record-Properties, Quick-Actions (`E-Mail-Entwurf` mit erzwungenem `draftOnly: true`, `Follow-up morgen`) und Tabs (`Timeline | Tasks | Notes | Relations | AI Drafts`).
+- **Command Menu & Ask AI:** `⌘K` Global Search über Firmen, Kontakte, Deals & Workflows; `⌘J` autonomer CRM-Copilot (`POST /api/twenty/agent`) mit Tool Calling.
+- **Settings & GraphQL Playground:** `Profile`, `Experience` (Light/Dark), `Data model` Schema-Inspektor und `APIs & Webhooks` mit interaktivem **GraphQL Playground** (`/graphql` & `/api/twenty/graphql`).
+
+---
+
+## ⚡ 2. 1:1 n8n Workflow Engine & Editor-UI in Pure Rust (`/n8n` · `/api/n8n/*` · `/webhook-rust/*`)
+
+Vollständige Pure-Rust DAG-Engine & Editor-UI in `src/n8n_engine.rs` & `src/ui_twenty_n8n.rs`:
+
+- **58 produktive Workflows** aus SQLite WAL inkl. `Tags`, `Settings`, `webhookPath`, `Duplicate` (`POST /api/n8n/workflows/:id/duplicate`) und `Delete` (`DELETE /api/n8n/workflows/:id`).
+- **Editor-UI:** Kollabierbare dunkle Sidebar (`Overview`, `Templates`, `Variables`, `Insights`), `52px` Header mit Inline-Titel, `+ Add tag`, `Editor | Executions | Evaluations`, Modellwahl (`0.6B`/`270M`/`1.2B`/`1.7B`), `Active`-Toggle und `Save`.
+- **Dot-Grid-Canvas:** SVG-Node-Icons für **29 Node-Typen**, D-förmige Trigger mit Blitz-Badge, AI-Agent-Root-Nodes mit Diamant-Ports & Sub-Nodes, Drag-&-Drop/Pan/Zoom, `What happens next?` Node-Creator-Drawer und Bottom-Logs-Panel.
+- **3-Spaltiges NDV-Modal (`▶ Test step`):** `INPUT | Parameters/Settings + ▶ Test step | OUTPUT` über `POST /api/n8n/workflows/:id/execute-node` inkl. Ausführung vorgelagerter DAG-Nodes und ungespeicherter Parameter-Overrides.
+- **Native Rust-Nodes:** `Webhook`, `Manual/Schedule/Chat/Email Trigger`, `HTTP Request`, `Code` (Sandbox), `If`, `Switch`, `Merge`, `Set`, `SplitInBatches`, `Postgres -> SQLite CRM Bridge`, `Google Sheets`, `Qdrant Vector Store`, `Ollama Embeddings & Chat Model`, `OpenAI Chat Model`, `Window Buffer Memory`, `AI Agent`, `RespondToWebhook`, `NoOp`, `ErrorTrigger` und `Twenty CRM Tool`.
+
+---
+
+## 📊 3. Showcase & Echtzeit-Telemetrie (`/showcase` · `/api/showcase/metrics`)
+
+Zeigt den Live-Vergleich **5.000 €/Monat Cloud vs. <20 €/Monat Pure Rust**, echte Prozessmetriken (`VmRSS` ~`21,3 MB`), Produktivdaten (`2.677+` Firmen, `10.407+` Notizen, `58` Workflows), lokale Ollama-Tiny-Models und Live-Smoke-Tests direkt im Browser.
+
+---
+
+## 🚀 Build, Start & E2E-Verifikation
+
+### Lokal / Bare-Metal bauen
 ```bash
-./scripts/install.sh
+cargo build --release
 ./target/release/conrad-crm
+```
+
+### Tests & Playwright-E2E-Verifikation
+```bash
+cargo test
+python3 tests/verify_1to1.py
 ```
 
 ### Docker Compose
@@ -66,9 +66,10 @@ Das CRM verbindet sich direkt mit einer lokalen Instanz von **Qwen 2.5 1.5B** (�
 docker compose up -d
 ```
 
-Öffne im Browser: **`http://localhost:8080`**
+Standardmäßig erreichbar unter `http://localhost:8090` (`/twenty`, `/n8n`, `/showcase`, `/graphql`, `/mcp`).
 
 ---
 
-## 🔒 Lizenz
-MIT License — 100 % kommerziell nutzbar, frei modifizierbar.
+## 🔒 Sicherheit & Lizenz
+- DSGVO-Leitplanken: E-Mail-Entwürfe nutzen strikt `draftOnly: true` (kein automatischer Versand), Rate-Limiter & Strict CSP im Axum-Middleware-Layer.
+- **Lizenz:** MIT License — frei modifizierbar und kommerziell nutzbar.

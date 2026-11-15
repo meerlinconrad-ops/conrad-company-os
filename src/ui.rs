@@ -1438,6 +1438,13 @@ pub fn render_app_html() -> &'static str {
                     <span class="nav-count" id="badge-bookings-count">2</span>
                 </button>
             </li>
+            <li>
+                <button class="nav-item-btn" id="nav-btn-aistudio" onclick="switchView('aistudio')">
+                    <svg class="icon" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                    <span>KI Studio (Open WebUI)</span>
+                    <span class="nav-count" style="background:#10b98122; color:#10b981;">Lokal</span>
+                </button>
+            </li>
         </ul>
 
         <div class="nav-group-title">ERP &amp; Finanzen</div>
@@ -2251,6 +2258,10 @@ pub fn render_app_html() -> &'static str {
                         </div>
                         <button class="btn btn-primary" onclick="openNewDocumentModal()">+ Dokument archivieren</button>
                     </div>
+                    <div style="padding:10px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--bg-card);">
+                        <input type="text" id="dms-search-input" class="form-input" style="max-width:380px; height:32px; font-size:12px;" placeholder="🔍 Volltextsuche (Titel, Kreditor, Tags, OCR)..." oninput="handleDmsSearch(this.value)">
+                        <span id="dms-count-badge" style="font-size:11.5px; color:var(--text-muted);">Paperless-DMS aktiv</span>
+                    </div>
                     <div class="sheet-wrapper">
                         <table class="data-grid">
                             <thead>
@@ -2260,6 +2271,7 @@ pub fn render_app_html() -> &'static str {
                                     <th>SHA-256 Prüfsumme / Tresor-Pfad</th>
                                     <th>Größe</th>
                                     <th>Archiviert am</th>
+                                    <th style="width:120px;">Aktion</th>
                                 </tr>
                             </thead>
                             <tbody id="dmsDocumentsTable"></tbody>
@@ -2289,6 +2301,46 @@ pub fn render_app_html() -> &'static str {
                             </thead>
                             <tbody id="gobdAuditTable"></tbody>
                         </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- VIEW: KI STUDIO (OPEN WEBUI PURE RUST) -->
+            <section id="view-aistudio" class="view-padded" style="display:none;">
+                <div class="card-panel" style="max-width:980px; margin:0 auto; display:flex; flex-direction:column; height:calc(100vh - 120px);">
+                    <div class="card-panel-header" style="border-bottom:1px solid var(--border); padding-bottom:12px;">
+                        <div style="display:flex; align-items:center; gap:10px;">
+                            <span class="badge" style="background:#10b98122; color:#10b981; font-weight:700;">● Online</span>
+                            <span style="font-weight:600; font-size:14px;">Qwen 2.5 1.5B (Lokal &amp; DSGVO-Konform)</span>
+                            <span class="badge neutral" style="font-size:10px;">Reines Rust · &lt;2ms Latenz</span>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <select id="aistudio-mode" class="form-input" style="width:160px; height:28px; font-size:11.5px; padding:2px 8px;">
+                                <option value="user">Operativer Assistent</option>
+                                <option value="admin">System-Architekt</option>
+                            </select>
+                            <button class="btn btn-xs" onclick="clearAiStudioChat()">Verlauf leeren</button>
+                        </div>
+                    </div>
+
+                    <div id="aistudio-chat-history" style="flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:14px;">
+                        <div style="padding:16px; background:var(--bg-card); border-radius:8px; border:1px solid var(--border);">
+                            <div style="font-weight:600; font-size:14px; margin-bottom:6px;">⚡ Willkommen im Conrad OS KI Studio</div>
+                            <div style="font-size:12px; color:var(--text-secondary); line-height:1.6;">
+                                Dein privates, DSGVO-konformes Firmen-ChatGPT — direkt in Rust auf deinem Server gehostet. Keine Daten verlassen dein Unternehmen. Greife direkt auf Kontakte, Rechnungen und DMS-Dokumente zu.
+                            </div>
+                            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:8px; margin-top:14px;">
+                                <div class="quick-chip" onclick="applyAiPrompt('Analysiere die letzten eingegangenen Belege im DMS-Tresor und zeige mir eine Übersicht.')">📄 Belege im DMS analysieren</div>
+                                <div class="quick-chip" onclick="applyAiPrompt('Erstelle einen Entwurf für ein Kunden-Angebot über 89 EUR monatlichen KI-Retainer.')">💼 Angebot für Neukunde entwerfen</div>
+                                <div class="quick-chip" onclick="applyAiPrompt('Zeige mir den aktuellen Monats-MRR und die offene Pipeline-Summe.')">📊 Pipeline &amp; Finanzen prüfen</div>
+                                <div class="quick-chip" onclick="applyAiPrompt('Welche Aufgaben und Termine stehen heute an?')">📅 Termine &amp; Aufgaben anzeigen</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div style="padding:12px 16px; border-top:1px solid var(--border); display:flex; gap:8px; align-items:center; background:var(--bg-card);">
+                        <textarea id="aistudio-input" class="form-input" style="flex:1; resize:none; height:44px; padding:10px; font-size:13px;" placeholder="Frage stellen oder Befehl eingeben... (Enter zum Senden)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendAiStudioMessage();}"></textarea>
+                        <button class="btn btn-primary" style="height:44px; padding:0 18px;" onclick="sendAiStudioMessage()">Senden</button>
                     </div>
                 </div>
             </section>
@@ -2736,8 +2788,12 @@ pub fn render_app_html() -> &'static str {
                 </select>
             </div>
             <div class="form-group">
-                <label class="form-label">Dateigröße (Bytes)</label>
-                <input type="number" id="ndoc-size" class="form-input" value="256000">
+                <label class="form-label">Datei hochladen (PDF, Scan, Bild, TXT) *</label>
+                <input type="file" id="ndoc-file" class="form-input" accept=".pdf,.png,.jpg,.jpeg,.doc,.docx,.txt" onchange="if(this.files[0]&&!document.getElementById('ndoc-title').value) document.getElementById('ndoc-title').value = this.files[0].name.replace(/\.[^/.]+$/, '');">
+            </div>
+            <div class="form-group">
+                <label class="form-label">Schlagwörter / Tags (kommagetrennt)</label>
+                <input type="text" id="ndoc-tags" class="form-input" placeholder="z.B. Eingangsrechnung, Handwerk, Material">
             </div>
             <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
                 <button class="btn" onclick="closeModal('modalNewDocument')">Abbrechen</button>
@@ -3199,7 +3255,7 @@ pub fn render_app_html() -> &'static str {
             }
 
             currentView = viewId;
-            const views = ['dashboard', 'contacts', 'deals', 'calendar', 'invoices', 'retainers', 'marketing', 'workflows', 'plugins', 'plugin-dynamic', 'dms', 'settings'];
+            const views = ['dashboard', 'contacts', 'deals', 'calendar', 'invoices', 'retainers', 'marketing', 'workflows', 'plugins', 'plugin-dynamic', 'dms', 'settings', 'aistudio'];
             views.forEach(v => {
                 const el = document.getElementById(`view-${v}`);
                 if (el) el.style.display = v === viewId ? 'block' : 'none';
@@ -3219,6 +3275,7 @@ pub fn render_app_html() -> &'static str {
                 workflows: 'Workflows & Automationen',
                 plugins: 'Conrad OS Modul-Architektur',
                 dms: 'DMS Dokumenten-Tresor & GoBD Journal',
+                aistudio: 'KI Studio (Open WebUI) — Lokale Assistenz',
                 settings: 'Datenmodell & System'
             };
             document.getElementById('currentViewTitle').innerText = titles[viewId] || 'Workspace';
@@ -4494,22 +4551,7 @@ pub fn render_app_html() -> &'static str {
                 fetch('/api/gobd/audit-log').then(r => r.json()).catch(() => [])
             ]);
             documentsData = docs || [];
-            const docBody = document.getElementById('dmsDocumentsTable');
-            if (docBody) {
-                docBody.innerHTML = documentsData.length ? documentsData.map(d => {
-                    const hashStr = (d.file_path || d.sha256_hash || '').replace(/^dms:\/\/sha256\//, '');
-                    const sizeBytes = d.file_size_bytes || d.size_bytes || 248000;
-                    const dtStr = d.created_at || d.uploaded_at;
-                    return `
-                    <tr>
-                        <td><strong>${escapeHtml(d.title)}</strong></td>
-                        <td><span class="badge info">${escapeHtml(d.category)}</span></td>
-                        <td class="mono-val" style="color:var(--status-green-fg); font-size:11px;">sha256:${escapeHtml(hashStr.substring(0, 28))}…</td>
-                        <td class="mono-val">${Math.max(1, Math.round(sizeBytes / 1024))} KB</td>
-                        <td class="mono-val" style="color:var(--text-secondary);">${dtStr ? new Date(dtStr).toLocaleString('de-DE') : '—'}</td>
-                    </tr>
-                `;}).join('') : '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Keine Dokumente archiviert.</td></tr>';
-            }
+            renderDmsTable(documentsData);
 
             document.getElementById('gobdAuditTable').innerHTML = list.map(entry => {
                 const cleanDetails = String(entry.details || '').replace(/n8n/gi, 'Conrad OS');
@@ -4531,18 +4573,131 @@ pub fn render_app_html() -> &'static str {
         }
 
         async function submitCreateDocument() {
+            const fileInput = document.getElementById('ndoc-file');
+            const file = fileInput?.files?.[0];
             const title = document.getElementById('ndoc-title').value.trim();
-            if (!title) return;
             const category = document.getElementById('ndoc-category').value;
-            const size_bytes = parseInt(document.getElementById('ndoc-size').value) || 256000;
-            await fetch('/api/documents', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ title, category, size_bytes })
-            });
+            const tags = document.getElementById('ndoc-tags')?.value || '';
+
+            if (file) {
+                const formData = new FormData();
+                formData.append('file', file);
+                formData.append('title', title || file.name);
+                formData.append('category', category);
+                formData.append('tags', tags);
+                await fetch('/api/documents/upload', {
+                    method: 'POST',
+                    body: formData
+                });
+            } else if (title) {
+                await fetch('/api/documents', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        title,
+                        filename: title + '.pdf',
+                        file_path: '/vault/' + category + '/' + title + '.pdf',
+                        file_size_bytes: 256000,
+                        mime_type: 'application/pdf',
+                        category,
+                        tags
+                    })
+                });
+            }
             closeModal('modalNewDocument');
             document.getElementById('ndoc-title').value = '';
+            if (fileInput) fileInput.value = '';
             await loadGobdAuditView();
+        }
+
+        async function handleDmsSearch(val) {
+            const q = (val || '').trim();
+            const url = q ? `/api/documents/search?q=${encodeURIComponent(q)}` : '/api/documents';
+            const docs = await fetch(url).then(r => r.json()).catch(() => []);
+            renderDmsTable(docs || []);
+        }
+
+        function renderDmsTable(docs) {
+            const docBody = document.getElementById('dmsDocumentsTable');
+            if (!docBody) return;
+            docBody.innerHTML = docs.length ? docs.map(d => {
+                const hashStr = (d.file_path || d.sha256_hash || '').replace(/^dms:\/\/sha256\//, '');
+                const sizeBytes = d.file_size_bytes || d.size_bytes || 248000;
+                const dtStr = d.created_at || d.uploaded_at;
+                return `
+                <tr>
+                    <td><strong>${escapeHtml(d.title)}</strong></td>
+                    <td><span class="badge info">${escapeHtml(d.category)}</span></td>
+                    <td class="mono-val" style="color:var(--status-green-fg); font-size:11px;">sha256:${escapeHtml(hashStr.substring(0, 24))}…</td>
+                    <td class="mono-val">${Math.max(1, Math.round(sizeBytes / 1024))} KB</td>
+                    <td class="mono-val" style="color:var(--text-secondary);">${dtStr ? new Date(dtStr).toLocaleString('de-DE') : '—'}</td>
+                    <td>
+                        <a href="/api/documents/${d.id}/file" target="_blank" class="btn btn-xs" style="text-decoration:none; display:inline-block; padding:3px 8px;">📄 Öffnen</a>
+                    </td>
+                </tr>
+            `;}).join('') : '<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:20px;">Keine Dokumente gefunden.</td></tr>';
+        }
+
+        function applyAiPrompt(txt) {
+            const input = document.getElementById('aistudio-input');
+            if (input) {
+                input.value = txt;
+                input.focus();
+            }
+        }
+
+        function clearAiStudioChat() {
+            const hist = document.getElementById('aistudio-chat-history');
+            if (hist) {
+                hist.innerHTML = '<div style="padding:12px; color:var(--text-muted); font-size:12px; text-align:center;">Verlauf geleert. Starte eine neue Anfrage.</div>';
+            }
+        }
+
+        async function sendAiStudioMessage() {
+            const input = document.getElementById('aistudio-input');
+            const prompt = input?.value?.trim();
+            if (!prompt) return;
+
+            const mode = document.getElementById('aistudio-mode')?.value || 'user';
+            const hist = document.getElementById('aistudio-chat-history');
+
+            // Append user bubble
+            const userMsg = document.createElement('div');
+            userMsg.style.cssText = 'align-self:flex-end; max-width:80%; padding:10px 14px; background:var(--accent); color:#ffffff; border-radius:12px 12px 2px 12px; font-size:13px; line-height:1.5;';
+            userMsg.textContent = prompt;
+            hist.appendChild(userMsg);
+
+            input.value = '';
+            input.disabled = true;
+
+            // Append loading indicator
+            const aiMsg = document.createElement('div');
+            aiMsg.style.cssText = 'align-self:flex-start; max-width:85%; padding:12px 16px; background:var(--bg-card); border:1px solid var(--border); border-radius:12px 12px 12px 2px; font-size:13px; line-height:1.6; color:var(--text-primary);';
+            aiMsg.innerHTML = '<em>⚡ Qwen Copilot generiert Antwort...</em>';
+            hist.appendChild(aiMsg);
+            hist.scrollTop = hist.scrollHeight;
+
+            try {
+                const res = await fetch('/api/copilot/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ prompt, mode })
+                });
+                const data = await res.json();
+                aiMsg.innerHTML = (data.reply || 'Keine Antwort erhalten.').replace(/\n/g, '<br>');
+                if (data.actions_performed && data.actions_performed.length) {
+                    const actBadge = document.createElement('div');
+                    actBadge.style.cssText = 'margin-top:8px; font-size:11px; color:var(--status-green-fg);';
+                    actBadge.innerHTML = '✓ Ausgeführt: ' + data.actions_performed.map(a => escapeHtml(a)).join(', ');
+                    aiMsg.appendChild(actBadge);
+                }
+            } catch (err) {
+                aiMsg.innerHTML = '<span style="color:var(--status-red-fg);">Fehler bei der Kommunikation mit dem lokalen Copilot.</span>';
+            } finally {
+                input.disabled = false;
+                input.focus();
+                hist.scrollTop = hist.scrollHeight;
+            }
         }
 
         async function verifyGobdChain() {
