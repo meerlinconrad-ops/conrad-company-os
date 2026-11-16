@@ -114,9 +114,9 @@ fn props_http_clean() -> Vec<Value> {
             "HTTP-Methode",
             "GET",
             &[("GET", "GET"), ("POST", "POST"), ("PUT", "PUT"), ("PATCH", "PATCH"), ("DELETE", "DELETE"), ("HEAD", "HEAD")],
-            "Auszufuehrende HTTP-Anfragemethode",
+            "Auszuführende HTTP-Anfragemethode",
         ),
-        p_str("url", "URL", "https://api.example.com/v1/resource", "Ziel-URL der Anfrage (unterstuetzt {{ }} Expressions)"),
+        p_str("url", "URL", "https://api.example.com/v1/resource", "Ziel-URL der Anfrage (unterstützt {{ }} Expressions)"),
         p_opt(
             "authentication",
             "Authentifizierung",
@@ -124,11 +124,15 @@ fn props_http_clean() -> Vec<Value> {
             &[("Keine", "none"), ("Credential verwenden", "predefinedCredentialType"), ("Bearer Header", "genericCredentialType")],
             "Art der Authentifizierung",
         ),
+        p_bool("sendQuery", "Query-Parameter senden", false, "URL-Query-Parameter hinzufügen"),
+        with_show(p_json("queryParameters", "Query-Parameter", r#"{"parameters":[{"name":"","value":""}]}"#, "Parameter-Liste {parameters:[{name,value}]}"), "sendQuery", &["true"]),
         p_bool("sendHeaders", "Header senden", false, "Benutzerdefinierte HTTP-Header mitgeben"),
-        with_show(p_json("headerParametersJson", "Header (JSON)", "{}", "Header als JSON-Objekt"), "sendHeaders", &["true"]),
+        with_show(p_json("headerParameters", "Header-Parameter", r#"{"parameters":[{"name":"","value":""}]}"#, "Header-Liste {parameters:[{name,value}]}"), "sendHeaders", &["true"]),
         p_bool("sendBody", "Body senden", false, "Request-Body mitsenden"),
+        with_show(p_opt("specifyBody", "Body angeben über", "json", &[("JSON", "json"), ("Schlüssel/Wert", "keypair"), ("Rohtext", "string")], "Format des Request-Body"), "sendBody", &["true"]),
         with_show(p_json("jsonBody", "JSON-Body", "{}", "JSON-Nutzlast"), "sendBody", &["true"]),
-        p_num("timeout", "Timeout (ms)", 10000.0, "Timeout in Millisekunden"),
+        with_show(p_json("bodyParameters", "Body-Parameter", r#"{"parameters":[{"name":"","value":""}]}"#, "Form- oder JSON-Felder"), "sendBody", &["true"]),
+        p_json("options", "Optionen (Timeout / FullResponse)", r#"{"timeout":10000,"response":{"response":{"fullResponse":false}}}"#, "Erweiterte HTTP-Optionen"),
     ]
 }
 
@@ -372,9 +376,9 @@ fn props_sticky() -> Vec<Value> {
 fn props_email() -> Vec<Value> {
     vec![
         p_str("fromEmail", "Absender", "merlin@conrad-ki.com", "Absenderadresse"),
-        p_str("toEmail", "Empfaenger", "={{ $json.email }}", "Ziel-E-Mail-Adresse"),
+        p_str("toEmail", "Empfänger", "={{ $json.email }}", "Ziel-E-Mail-Adresse"),
         p_str("subject", "Betreff", "={{ $json.subject || 'Nachricht von Conrad KI' }}", "Betreffzeile"),
-        p_code("text", "Nachricht (Text/HTML)", "Guten Tag,\n\nvielen Dank fuer Ihre Anfrage.", "E-Mail-Inhalt"),
+        p_code("text", "Nachricht (Text/HTML)", "Guten Tag,\n\nvielen Dank für Ihre Anfrage.", "E-Mail-Inhalt"),
         p_bool("draftOnly", "Immer nur als Entwurf (Sicherheitsregel)", true, "Verhindert automatischen Versand ohne manuelle Freigabe"),
     ]
 }
@@ -382,14 +386,124 @@ fn props_email() -> Vec<Value> {
 fn props_execute_workflow() -> Vec<Value> {
     vec![
         p_str("workflowId", "Ziel-Workflow ID", "", "ID des aufzurufenden Sub-Workflows"),
-        p_opt("mode", "Aufrufmodus", "once", &[("Einmal mit allen Items", "once"), ("Pro Item einzeln", "each")], "Uebergabeverhalten"),
+        p_opt("mode", "Aufrufmodus", "once", &[("Einmal mit allen Items", "once"), ("Pro Item einzeln", "each")], "Übergabeverhalten"),
+    ]
+}
+
+fn props_respond_webhook() -> Vec<Value> {
+    vec![
+        p_opt("respondWith", "Antworten mit", "firstIncomingItem", &[("Erstes eingehendes Item", "firstIncomingItem"), ("Alle eingehenden Items", "allIncomingItems"), ("JSON", "json"), ("Text", "text"), ("Keine Daten", "noData")], "Inhalt der HTTP-Antwort"),
+        p_num("responseCode", "HTTP Statuscode", 200.0, "Statuscode der Webhook-Antwort"),
+        with_show(p_json("responseBody", "Antwort-Body (JSON)", "={{ JSON.stringify($json) }}", "Individueller Antwort-Body"), "respondWith", &["json", "text"]),
+    ]
+}
+
+fn props_stop_and_error() -> Vec<Value> {
+    vec![
+        p_opt("errorType", "Fehlertyp", "errorMessage", &[("Fehlermeldung", "errorMessage"), ("Fehlerobjekt", "errorObject")], "Art des Abbruchs"),
+        p_str("errorMessage", "Fehlermeldung", "Workflow wegen Validierungsfehler gestoppt", "Wird im Ausführungsprotokoll und an errorWorkflow übergeben"),
+    ]
+}
+
+fn props_html() -> Vec<Value> {
+    vec![
+        p_opt("operation", "Operation", "extractHtmlContent", &[("HTML-Inhalt extrahieren", "extractHtmlContent"), ("HTML-Template erzeugen", "generateHtmlTemplate"), ("In HTML-Tabelle umwandeln", "convertToHtmlTable")], "HTML-Verarbeitungsmodus"),
+        with_show(p_str("dataPropertyName", "Quellfeld", "data", "Feldname mit dem HTML-String"), "operation", &["extractHtmlContent"]),
+        with_show(p_json("extractionValues", "Extraktionsregeln", r#"{"values":[{"key":"titel","cssSelector":"h1","returnValue":"text","returnArray":false}]}"#, "CSS-Selektor-Regeln"), "operation", &["extractHtmlContent"]),
+        with_show(p_code("html", "HTML-Template", "<div><h1>{{ $json.title }}</h1></div>", "Vorlage mit {{ }} Expressions"), "operation", &["generateHtmlTemplate"]),
+    ]
+}
+
+fn props_xml() -> Vec<Value> {
+    vec![
+        p_opt("mode", "Modus", "xmlToJson", &[("XML zu JSON", "xmlToJson"), ("JSON zu XML", "jsonToXml")], "Konvertierungsrichtung"),
+        p_str("dataPropertyName", "Eigenschaftsname", "data", "Quell-/Zielfeldname"),
+        p_json("options", "Optionen", r#"{"rootName":"root"}"#, "XML-Optionen (z. B. rootName)"),
+    ]
+}
+
+fn props_markdown() -> Vec<Value> {
+    vec![
+        p_opt("mode", "Modus", "markdownToHtml", &[("Markdown zu HTML", "markdownToHtml"), ("HTML zu Markdown", "htmlToMarkdown")], "Konvertierungsrichtung"),
+        with_show(p_code("markdown", "Markdown", "={{ $json.text }}", "Markdown-Eingabetext"), "mode", &["markdownToHtml"]),
+        with_show(p_code("html", "HTML", "={{ $json.html }}", "HTML-Eingabe"), "mode", &["htmlToMarkdown"]),
+        p_str("destinationKey", "Zielfeld", "data", "Feld für das konvertierte Ergebnis"),
+    ]
+}
+
+fn props_file_extract() -> Vec<Value> {
+    vec![
+        p_opt("operation", "Dateiformat", "csv", &[("CSV", "csv"), ("TSV", "tsv"), ("JSON", "fromJson"), ("Rohtext", "text")], "Format der einzulesenden Datei"),
+        p_str("binaryPropertyName", "Binärfeld", "data", "Name der binären/Base64 Eigenschaft"),
+        p_json("options", "Optionen", r#"{"headerRow":true}"#, "Parser-Optionen"),
+    ]
+}
+
+fn props_file_convert() -> Vec<Value> {
+    vec![
+        p_opt("operation", "Zielformat", "csv", &[("CSV", "csv"), ("TSV", "tsv"), ("JSON", "toJson"), ("Text", "toText"), ("HTML-Tabelle", "html")], "Ausgabeformat"),
+        p_str("binaryPropertyName", "Binärfeld", "data", "Ziel-Eigenschaft für Binary/Base64"),
+    ]
+}
+
+fn props_compression() -> Vec<Value> {
+    vec![
+        p_opt("operation", "Operation", "compress", &[("Komprimieren (ZIP)", "compress"), ("Entpacken (ZIP)", "decompress")], "Komprimieren oder Entpacken"),
+        p_str("binaryPropertyName", "Binärfeld", "data", "Name der Binary-Eigenschaft"),
+        with_show(p_str("fileName", "Dateiname im Archiv", "data.json", "Name der Datei im ZIP-Archiv"), "operation", &["compress"]),
+    ]
+}
+
+fn props_rss() -> Vec<Value> {
+    vec![p_str("url", "Feed-URL", "https://news.ycombinator.com/rss", "URL des RSS- oder Atom-Feeds")]
+}
+
+fn props_exec_cmd() -> Vec<Value> {
+    vec![p_str("command", "Befehl (Allowlist)", "date -Iseconds", "Erlaubt: date, uname, uptime, df, free, whoami, pwd, echo, hostname")]
+}
+
+fn props_form_trigger() -> Vec<Value> {
+    vec![
+        p_str("path", "Formular-Pfad", "kontakt-anfrage", "Unter /form/<pfad> erreichbar"),
+        p_str("formTitle", "Formular-Titel", "Kontaktanfrage", "Überschrift des Webformulars"),
+        p_str("formDescription", "Beschreibung", "Bitte füllen Sie die Felder aus.", "Hinweistext"),
+    ]
+}
+
+fn props_rename_keys() -> Vec<Value> {
+    vec![p_json("keys", "Schlüssel-Zuordnung", r#"{"ui":[{"currentKey":"alt","newKey":"neu"}]}"#, "Liste umzubenennender JSON-Schlüssel")]
+}
+
+fn props_compare_datasets() -> Vec<Value> {
+    vec![
+        p_json("mergeByFields", "Vergleichsfelder", r#"{"values":[{"field1":"id","field2":"id"}]}"#, "Schlüsselfelder zwischen Eingang A und B"),
+        p_opt("resolve", "Konfliktauflösung", "preferInput1", &[("Eingang A bevorzugen", "preferInput1"), ("Eingang B bevorzugen", "preferInput2")], "Verhalten bei Unterschieden"),
+    ]
+}
+
+fn props_memory() -> Vec<Value> {
+    vec![
+        p_opt("sessionIdType", "Session-ID Quelle", "fromInput", &[("Aus Eingabedaten (sessionId)", "fromInput"), ("Manueller Schlüssel", "customKey")], "Zuordnung der Gesprächshistorie"),
+        p_num("contextWindowLength", "Speichertiefe (Turns)", 8.0, "Anzahl gespeicherter Konversationsrunden"),
+    ]
+}
+
+fn props_twenty_crm() -> Vec<Value> {
+    vec![
+        p_opt("resource", "Ressource", "company", &[("Firma (Company)", "company"), ("Kontakt (Person)", "person"), ("Deal (Opportunity)", "opportunity"), ("Aufgabe (Task)", "task"), ("Notiz (Note)", "note")], "CRM-Objekttyp"),
+        p_opt("operation", "Operation", "getAll", &[("Alle abrufen (getAll)", "getAll"), ("Einzeln abrufen (get)", "get"), ("Erstellen (create)", "create"), ("Aktualisieren (update)", "update"), ("Löschen (delete)", "delete")], "CRM-Aktion"),
+        p_str("workspace", "Workspace", "conrad-ki", "Ziel-Workspace im CRM"),
+        with_show(p_str("recordId", "Datensatz-ID", "={{ $json.id }}", "UUID des CRM-Eintrags"), "operation", &["get", "update", "delete"]),
+        with_show(p_str("search", "Suchfilter", "", "Optionaler Suchbegriff"), "operation", &["getAll"]),
+        with_show(p_str("name", "Name / Firma", "={{ $json.name }}", "Name (bei Firma/Deal)"), "operation", &["create", "update"]),
+        with_show(p_str("title", "Titel (Aufgabe/Notiz)", "={{ $json.title }}", "Titel für Aufgabe oder Notiz"), "operation", &["create", "update"]),
     ]
 }
 
 fn props_generic_op() -> Vec<Value> {
     vec![
         p_str("resource", "Ressource", "default", "Zielressource"),
-        p_str("operation", "Operation", "get", "Auszufuehrende Aktion"),
+        p_str("operation", "Operation", "get", "Auszuführende Aktion"),
         p_json("parametersJson", "Parameter (JSON)", "{}", "Erweiterte Node-Parameter"),
     ]
 }
@@ -398,34 +512,34 @@ fn specs() -> Vec<NodeSpec> {
     let mut v = vec![
         // Triggers
         NodeSpec { name: "n8n-nodes-base.manualTrigger", display_name: "Manueller Trigger", category: "Trigger", icon: "play", group: &["trigger"], description: "Startet den Workflow manuell im Editor oder per API.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
-        NodeSpec { name: "n8n-nodes-base.webhook", display_name: "Webhook", category: "Trigger", icon: "webhook", group: &["trigger"], description: "Empfaengt eingehende HTTP-Anfragen auf /webhook/* und /webhook-test/*.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_webhook },
+        NodeSpec { name: "n8n-nodes-base.webhook", display_name: "Webhook", category: "Trigger", icon: "webhook", group: &["trigger"], description: "Empfängt eingehende HTTP-Anfragen auf /webhook/* und /webhook-test/*.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_webhook },
         NodeSpec { name: "n8n-nodes-base.scheduleTrigger", display_name: "Zeitplan-Trigger (Schedule)", category: "Trigger", icon: "clock", group: &["trigger"], description: "Startet Workflows zyklisch per Cron oder Intervall.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_schedule },
-        NodeSpec { name: "n8n-nodes-base.formTrigger", display_name: "Formular-Trigger", category: "Trigger", icon: "clipboard", group: &["trigger"], description: "Stellt ein HTML-Formular unter /form/:path bereit und startet bei Absendung.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.errorTrigger", display_name: "Fehler-Trigger", category: "Trigger", icon: "alert-triangle", group: &["trigger"], description: "Wird bei Fehlern in verknuepften Workflows ausgeloest.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
-        NodeSpec { name: "n8n-nodes-base.executeWorkflowTrigger", display_name: "Sub-Workflow Trigger", category: "Trigger", icon: "log-in", group: &["trigger"], description: "Eintrittspunkt fuer Aufrufe ueber 'Execute Workflow'.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.chatTrigger", display_name: "Chat-Trigger", category: "Trigger", icon: "message-circle", group: &["trigger"], description: "Einstiegspunkt fuer interaktive KI-Chat-Sessions.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
-        NodeSpec { name: "n8n-nodes-base.emailReadImap", display_name: "E-Mail Trigger (IMAP)", category: "Trigger", icon: "mail", group: &["trigger"], description: "Ueberwacht ein IMAP-Postfach auf neue E-Mails.", inputs: &[], outputs: &["main"], credential: Some("imap"), usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.formTrigger", display_name: "Formular-Trigger", category: "Trigger", icon: "clipboard", group: &["trigger"], description: "Stellt ein HTML-Formular unter /form/:path bereit und startet bei Absendung.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_form_trigger },
+        NodeSpec { name: "n8n-nodes-base.errorTrigger", display_name: "Fehler-Trigger", category: "Trigger", icon: "alert-triangle", group: &["trigger"], description: "Wird bei Fehlern in verknüpften Workflows ausgelöst.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
+        NodeSpec { name: "n8n-nodes-base.executeWorkflowTrigger", display_name: "Sub-Workflow Trigger", category: "Trigger", icon: "log-in", group: &["trigger"], description: "Eintrittspunkt für Aufrufe über 'Execute Workflow'.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.chatTrigger", display_name: "Chat-Trigger", category: "Trigger", icon: "message-circle", group: &["trigger"], description: "Einstiegspunkt für interaktive KI-Chat-Sessions.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
+        NodeSpec { name: "n8n-nodes-base.emailReadImap", display_name: "E-Mail Trigger (IMAP)", category: "Trigger", icon: "mail", group: &["trigger"], description: "Überwacht ein IMAP-Postfach auf neue E-Mails.", inputs: &[], outputs: &["main"], credential: Some("imap"), usable_as_tool: false, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.telegramTrigger", display_name: "Telegram Trigger", category: "Trigger", icon: "send", group: &["trigger"], description: "Startet bei neuen Telegram-Bot-Nachrichten.", inputs: &[], outputs: &["main"], credential: Some("telegramApi"), usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.slackTrigger", display_name: "Slack Trigger", category: "Trigger", icon: "hash", group: &["trigger"], description: "Startet bei neuen Slack-Nachrichten oder Erwaehnungen.", inputs: &[], outputs: &["main"], credential: Some("slackApi"), usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.githubTrigger", display_name: "GitHub Trigger", category: "Trigger", icon: "git-branch", group: &["trigger"], description: "Empfaengt Push-, PR- und Issue-Webhooks von GitHub.", inputs: &[], outputs: &["main"], credential: Some("githubApi"), usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.slackTrigger", display_name: "Slack Trigger", category: "Trigger", icon: "hash", group: &["trigger"], description: "Startet bei neuen Slack-Nachrichten oder Erwähnungen.", inputs: &[], outputs: &["main"], credential: Some("slackApi"), usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.githubTrigger", display_name: "GitHub Trigger", category: "Trigger", icon: "git-branch", group: &["trigger"], description: "Empfängt Push-, PR- und Issue-Webhooks von GitHub.", inputs: &[], outputs: &["main"], credential: Some("githubApi"), usable_as_tool: false, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.stripeTrigger", display_name: "Stripe Trigger", category: "Trigger", icon: "credit-card", group: &["trigger"], description: "Reagiert auf Stripe-Zahlungs- und Abo-Events.", inputs: &[], outputs: &["main"], credential: Some("stripeApi"), usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.rssFeedReadTrigger", display_name: "RSS-Feed Trigger", category: "Trigger", icon: "rss", group: &["trigger"], description: "Ueberwacht RSS/Atom-Feeds auf neue Eintraege.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.rssFeedReadTrigger", display_name: "RSS-Feed Trigger", category: "Trigger", icon: "rss", group: &["trigger"], description: "Überwacht RSS/Atom-Feeds auf neue Einträge.", inputs: &[], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_rss },
 
         // Kern & Transformation
         NodeSpec { name: "n8n-nodes-base.httpRequest", display_name: "HTTP Request", category: "Kern", icon: "globe", group: &["output"], description: "Sendet HTTP/REST/GraphQL-Anfragen (inkl. Auth, Retry, Expressions & SSRF-Schutz).", inputs: &["main"], outputs: &["main"], credential: Some("httpHeaderAuth"), usable_as_tool: true, properties: props_http_clean },
-        NodeSpec { name: "n8n-nodes-base.code", display_name: "Code (QuickJS / Python)", category: "Kern", icon: "code", group: &["transform"], description: "Fuehrt echtes JavaScript (QuickJS mit Luxon & JMESPath) oder Python 3 aus.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_code },
-        NodeSpec { name: "n8n-nodes-base.set", display_name: "Edit Fields (Set)", category: "Datenverarbeitung", icon: "edit-3", group: &["input"], description: "Erstellt, aendert oder filtert JSON-Felder via Assignments & Expressions.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_set },
+        NodeSpec { name: "n8n-nodes-base.code", display_name: "Code (QuickJS / Python)", category: "Kern", icon: "code", group: &["transform"], description: "Führt echtes JavaScript (QuickJS mit Luxon & JMESPath) oder Python 3 aus.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_code },
+        NodeSpec { name: "n8n-nodes-base.set", display_name: "Edit Fields (Set)", category: "Datenverarbeitung", icon: "edit-3", group: &["input"], description: "Erstellt, ändert oder filtert JSON-Felder via Assignments & Expressions.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_set },
         NodeSpec { name: "n8n-nodes-base.if", display_name: "IF (Verzweigung)", category: "Datenfluss", icon: "git-branch", group: &["transform"], description: "Teilt Items anhand von Vergleichsregeln auf Ausgang 0 (Wahr) und 1 (Falsch).", inputs: &["main"], outputs: &["main", "main"], credential: None, usable_as_tool: false, properties: props_if },
-        NodeSpec { name: "n8n-nodes-base.switch", display_name: "Switch", category: "Datenfluss", icon: "share-2", group: &["transform"], description: "Leitet Items dynamisch anhand von Regeln oder Index in 4+ Ausgaenge.", inputs: &["main"], outputs: &["main", "main", "main", "main"], credential: None, usable_as_tool: false, properties: props_switch },
-        NodeSpec { name: "n8n-nodes-base.filter", display_name: "Filter", category: "Datenfluss", icon: "filter", group: &["transform"], description: "Laesst nur Items passieren, die alle Filterregeln erfuellen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_if },
-        NodeSpec { name: "n8n-nodes-base.merge", display_name: "Merge", category: "Datenfluss", icon: "git-merge", group: &["transform"], description: "Fuehrt zwei Eingaenge per Append, Position, SQL-Join oder Multiplex zusammen.", inputs: &["main", "main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_merge },
-        NodeSpec { name: "n8n-nodes-base.splitInBatches", display_name: "Loop Over Items (Split in Batches)", category: "Datenfluss", icon: "repeat", group: &["transform"], description: "Verarbeitet grosse Item-Listen schrittweise in Batches (Output 0 = Done, Output 1 = Loop).", inputs: &["main"], outputs: &["main", "main"], credential: None, usable_as_tool: false, properties: props_split_batches },
+        NodeSpec { name: "n8n-nodes-base.switch", display_name: "Switch", category: "Datenfluss", icon: "share-2", group: &["transform"], description: "Leitet Items dynamisch anhand von Regeln oder Index in 4+ Ausgänge.", inputs: &["main"], outputs: &["main", "main", "main", "main"], credential: None, usable_as_tool: false, properties: props_switch },
+        NodeSpec { name: "n8n-nodes-base.filter", display_name: "Filter", category: "Datenfluss", icon: "filter", group: &["transform"], description: "Lässt nur Items passieren, die alle Filterregeln erfüllen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_if },
+        NodeSpec { name: "n8n-nodes-base.merge", display_name: "Merge", category: "Datenfluss", icon: "git-merge", group: &["transform"], description: "Führt zwei Eingänge per Append, Position, SQL-Join oder Multiplex zusammen.", inputs: &["main", "main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_merge },
+        NodeSpec { name: "n8n-nodes-base.splitInBatches", display_name: "Loop Over Items (Split in Batches)", category: "Datenfluss", icon: "repeat", group: &["transform"], description: "Verarbeitet große Item-Listen schrittweise in Batches (Output 0 = Done, Output 1 = Loop).", inputs: &["main"], outputs: &["main", "main"], credential: None, usable_as_tool: false, properties: props_split_batches },
         NodeSpec { name: "n8n-nodes-base.wait", display_name: "Wait", category: "Datenfluss", icon: "pause-circle", group: &["organization"], description: "Pausiert bis Zeitablauf oder /webhook-waiting/:executionId Aufruf.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_wait },
-        NodeSpec { name: "n8n-nodes-base.respondToWebhook", display_name: "Respond to Webhook", category: "Kern", icon: "corner-up-left", group: &["output"], description: "Sendet eine definierte HTTP-Antwort an den aufrufenden Webhook zurueck.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.respondToWebhook", display_name: "Respond to Webhook", category: "Kern", icon: "corner-up-left", group: &["output"], description: "Sendet eine definierte HTTP-Antwort an den aufrufenden Webhook zurück.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_respond_webhook },
         NodeSpec { name: "n8n-nodes-base.executeWorkflow", display_name: "Execute Sub-Workflow", category: "Datenfluss", icon: "layers", group: &["transform"], description: "Ruft einen anderen gespeicherten Workflow rekursiv auf.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_execute_workflow },
         NodeSpec { name: "n8n-nodes-base.stickyNote", display_name: "Haftnotiz (Sticky Note)", category: "Kern", icon: "sticky-note", group: &["organization"], description: "Frei verschiebbare und skalierbare Notiz auf dem Canvas.", inputs: &[], outputs: &[], credential: None, usable_as_tool: false, properties: props_sticky },
-        NodeSpec { name: "n8n-nodes-base.noOp", display_name: "No Operation (Durchreichen)", category: "Datenfluss", icon: "arrow-right", group: &["organization"], description: "Reicht eingehende Items unveraendert an den naechsten Node weiter.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
-        NodeSpec { name: "n8n-nodes-base.stopAndError", display_name: "Stop and Error", category: "Datenfluss", icon: "octagon", group: &["organization"], description: "Bricht die Workflow-Ausfuehrung kontrolliert mit einer Fehlermeldung ab.", inputs: &["main"], outputs: &[], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.noOp", display_name: "No Operation (Durchreichen)", category: "Datenfluss", icon: "arrow-right", group: &["organization"], description: "Reicht eingehende Items unverändert an den nächsten Node weiter.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: Vec::new },
+        NodeSpec { name: "n8n-nodes-base.stopAndError", display_name: "Stop and Error", category: "Datenfluss", icon: "octagon", group: &["organization"], description: "Bricht die Workflow-Ausführung kontrolliert mit einer Fehlermeldung ab.", inputs: &["main"], outputs: &[], credential: None, usable_as_tool: false, properties: props_stop_and_error },
 
         // Datenverarbeitung
         NodeSpec { name: "n8n-nodes-base.splitOut", display_name: "Split Out", category: "Datenverarbeitung", icon: "scissors", group: &["transform"], description: "Zerlegt ein Array-Feld in einzelne Items.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_split_out },
@@ -433,66 +547,66 @@ fn specs() -> Vec<NodeSpec> {
         NodeSpec { name: "n8n-nodes-base.summarize", display_name: "Summarize", category: "Datenverarbeitung", icon: "bar-chart-2", group: &["transform"], description: "Gruppiert und berechnet Count, Sum, Avg, Min, Max.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_summarize },
         NodeSpec { name: "n8n-nodes-base.sort", display_name: "Sort", category: "Datenverarbeitung", icon: "arrow-up-down", group: &["transform"], description: "Sortiert Items auf- oder absteigend nach Feldnamen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_sort },
         NodeSpec { name: "n8n-nodes-base.limit", display_name: "Limit", category: "Datenverarbeitung", icon: "sliders", group: &["transform"], description: "Begrenzt auf die ersten oder letzten N Items.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_limit },
-        NodeSpec { name: "n8n-nodes-base.removeDuplicates", display_name: "Remove Duplicates", category: "Datenverarbeitung", icon: "copy", group: &["transform"], description: "Entfernt doppelte Items anhand aller oder ausgewaehlter Felder.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_remove_dupes },
-        NodeSpec { name: "n8n-nodes-base.compareDatasets", display_name: "Compare Datasets", category: "Datenverarbeitung", icon: "columns", group: &["transform"], description: "Vergleicht zwei Eingaenge (Nur A / Uebereinstimmend / Unterschiedlich / Nur B).", inputs: &["main", "main"], outputs: &["main", "main", "main", "main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.renameKeys", display_name: "Rename Keys", category: "Datenverarbeitung", icon: "type", group: &["transform"], description: "Benennt JSON-Schluessel in allen Items um.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.itemLists", display_name: "Item Lists (Legacy)", category: "Datenverarbeitung", icon: "list", group: &["transform"], description: "Kompatibilitaets-Node fuer Split Out, Sort, Limit und Aggregate.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_split_out },
+        NodeSpec { name: "n8n-nodes-base.removeDuplicates", display_name: "Remove Duplicates", category: "Datenverarbeitung", icon: "copy", group: &["transform"], description: "Entfernt doppelte Items anhand aller oder ausgewählter Felder.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_remove_dupes },
+        NodeSpec { name: "n8n-nodes-base.compareDatasets", display_name: "Compare Datasets", category: "Datenverarbeitung", icon: "columns", group: &["transform"], description: "Vergleicht zwei Eingänge (Nur A / Übereinstimmend / Unterschiedlich / Nur B).", inputs: &["main", "main"], outputs: &["main", "main", "main", "main"], credential: None, usable_as_tool: false, properties: props_compare_datasets },
+        NodeSpec { name: "n8n-nodes-base.renameKeys", display_name: "Rename Keys", category: "Datenverarbeitung", icon: "type", group: &["transform"], description: "Benennt JSON-Schlüssel in allen Items um.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_rename_keys },
+        NodeSpec { name: "n8n-nodes-base.itemLists", display_name: "Item Lists (Legacy)", category: "Datenverarbeitung", icon: "list", group: &["transform"], description: "Kompatibilitäts-Node für Split Out, Sort, Limit und Aggregate.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_split_out },
         NodeSpec { name: "n8n-nodes-base.dateTime", display_name: "Date & Time", category: "Datenverarbeitung", icon: "calendar", group: &["transform"], description: "Formatiert, konvertiert und berechnet Zeitstempel mit Zeitzonen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_datetime },
         NodeSpec { name: "n8n-nodes-base.dataTable", display_name: "Datentabelle", category: "Datenverarbeitung", icon: "table", group: &["transform"], description: "Liest, schreibt und sucht in persistenten lokalen SQLite-Datentabellen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_data_table },
 
         // Dateien & Krypto
         NodeSpec { name: "n8n-nodes-base.crypto", display_name: "Crypto", category: "Dateien & Krypto", icon: "lock", group: &["transform"], description: "Berechnet MD5/SHA/HMAC Hashes und generiert sichere Zufallswerte.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_crypto },
         NodeSpec { name: "n8n-nodes-base.jwt", display_name: "JWT", category: "Dateien & Krypto", icon: "key", group: &["transform"], description: "Signiert, verifiziert und dekodiert JSON Web Tokens (HS256).", inputs: &["main"], outputs: &["main"], credential: Some("jwtAuth"), usable_as_tool: true, properties: props_jwt },
-        NodeSpec { name: "n8n-nodes-base.html", display_name: "HTML", category: "Dateien & Krypto", icon: "file-code", group: &["transform"], description: "Extrahiert CSS-Selektoren oder erzeugt HTML-Tabellen und Templates.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.xml", display_name: "XML", category: "Dateien & Krypto", icon: "code", group: &["transform"], description: "Konvertiert zwischen XML und JSON.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.markdown", display_name: "Markdown", category: "Dateien & Krypto", icon: "file-text", group: &["transform"], description: "Wandelt Markdown in HTML und HTML in Markdown um.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.compression", display_name: "Compression", category: "Dateien & Krypto", icon: "archive", group: &["transform"], description: "Komprimiert oder entpackt Daten (Gzip/Deflate/Base64).", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.extractFromFile", display_name: "Extract from File", category: "Dateien & Krypto", icon: "file-plus", group: &["transform"], description: "Parst CSV, JSON, Text oder Base64-Dateien in strukturierte Items.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.convertToFile", display_name: "Convert to File", category: "Dateien & Krypto", icon: "download", group: &["transform"], description: "Exportiert Items als CSV, JSON oder Base64-Binaerdatei.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.rssFeedRead", display_name: "RSS Read", category: "Dateien & Krypto", icon: "rss", group: &["input"], description: "Liest und parst RSS/Atom-XML-Feeds.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.form", display_name: "Formular", category: "Kern", icon: "check-square", group: &["input"], description: "Zwischenformular oder Bestaetigungsseite im Workflow.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.html", display_name: "HTML", category: "Dateien & Krypto", icon: "file-code", group: &["transform"], description: "Extrahiert CSS-Selektoren oder erzeugt HTML-Tabellen und Templates.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_html },
+        NodeSpec { name: "n8n-nodes-base.xml", display_name: "XML", category: "Dateien & Krypto", icon: "code", group: &["transform"], description: "Konvertiert zwischen XML und JSON.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_xml },
+        NodeSpec { name: "n8n-nodes-base.markdown", display_name: "Markdown", category: "Dateien & Krypto", icon: "file-text", group: &["transform"], description: "Wandelt Markdown in HTML und HTML in Markdown um.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_markdown },
+        NodeSpec { name: "n8n-nodes-base.compression", display_name: "Compression (ZIP)", category: "Dateien & Krypto", icon: "archive", group: &["transform"], description: "Erzeugt und entpackt standardkonforme ZIP-Archive.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_compression },
+        NodeSpec { name: "n8n-nodes-base.extractFromFile", display_name: "Extract from File", category: "Dateien & Krypto", icon: "file-plus", group: &["transform"], description: "Parst CSV, TSV, JSON oder Base64-Dateien in strukturierte Items.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_file_extract },
+        NodeSpec { name: "n8n-nodes-base.convertToFile", display_name: "Convert to File", category: "Dateien & Krypto", icon: "download", group: &["transform"], description: "Exportiert Items als echte CSV, TSV, JSON oder HTML-Datei.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_file_convert },
+        NodeSpec { name: "n8n-nodes-base.rssFeedRead", display_name: "RSS Read", category: "Dateien & Krypto", icon: "rss", group: &["input"], description: "Liest und parst echte RSS/Atom-XML-Feeds.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_rss },
+        NodeSpec { name: "n8n-nodes-base.form", display_name: "Formular", category: "Kern", icon: "check-square", group: &["input"], description: "Zwischenformular oder Bestätigungsseite im Workflow.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_form_trigger },
 
         // KI & LangChain Cluster
         NodeSpec { name: "@n8n/n8n-nodes-langchain.agent", display_name: "AI Agent", category: "KI & LangChain", icon: "bot", group: &["transform"], description: "Autonomer ReAct/Tool-Calling Agent mit ChatModel, Memory und Sub-Tools.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_agent },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.chainLlm", display_name: "Basic LLM Chain", category: "KI & LangChain", icon: "message-square", group: &["transform"], description: "Fuehrt strukturierte Prompts direkt ueber ein verknuepftes Sprachmodell aus.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_agent },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.chainSummarization", display_name: "Summarization Chain", category: "KI & LangChain", icon: "align-left", group: &["transform"], description: "Fasst lange Dokumente oder Item-Listen ueber das LLM zusammen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_agent },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.chainLlm", display_name: "Basic LLM Chain", category: "KI & LangChain", icon: "message-square", group: &["transform"], description: "Führt strukturierte Prompts direkt über das lokale KI-Modell aus.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_agent },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.chainSummarization", display_name: "Summarization Chain", category: "KI & LangChain", icon: "align-left", group: &["transform"], description: "Fasst lange Dokumente oder Item-Listen über das LLM zusammen.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_agent },
         NodeSpec { name: "@n8n/n8n-nodes-langchain.textClassifier", display_name: "Text Classifier", category: "KI & LangChain", icon: "tag", group: &["transform"], description: "Klassifiziert eingehende Texte per LLM in definierte Kategorien.", inputs: &["main"], outputs: &["main", "main"], credential: None, usable_as_tool: false, properties: props_agent },
         NodeSpec { name: "@n8n/n8n-nodes-langchain.sentimentAnalysis", display_name: "Sentiment Analysis", category: "KI & LangChain", icon: "smile", group: &["transform"], description: "Bewertet Stimmungslage (Positiv/Neutral/Negativ) von Kundenanfragen.", inputs: &["main"], outputs: &["main", "main", "main"], credential: None, usable_as_tool: false, properties: props_agent },
         NodeSpec { name: "@n8n/n8n-nodes-langchain.informationExtractor", display_name: "Information Extractor", category: "KI & LangChain", icon: "search", group: &["transform"], description: "Extrahiert strukturierte JSON-Schemata aus unstrukturiertem Text.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_agent },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatOllama", display_name: "Ollama Chat Model", category: "KI & LangChain", icon: "cpu", group: &["transform"], description: "Bindet lokales Ollama (z.B. Gemma/Llama/Mistral) datenschutzkonform ein.", inputs: &[], outputs: &["ai_languageModel"], credential: Some("ollamaApi"), usable_as_tool: false, properties: props_llm },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatOpenAi", display_name: "OpenAI Chat Model", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "OpenAI-kompatibles Chat-Modell (GPT / vLLM / OpenRouter).", inputs: &[], outputs: &["ai_languageModel"], credential: Some("openAiApi"), usable_as_tool: false, properties: props_llm },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatAnthropic", display_name: "Anthropic Chat Model", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "Claude Chat-Modell Sub-Node.", inputs: &[], outputs: &["ai_languageModel"], credential: Some("anthropicApi"), usable_as_tool: false, properties: props_llm },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatGoogleGemini", display_name: "Google Gemini Chat Model", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "Gemini Sprachmodell Sub-Node.", inputs: &[], outputs: &["ai_languageModel"], credential: Some("googlePalmApi"), usable_as_tool: false, properties: props_llm },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.memoryBufferWindow", display_name: "Simple Memory", category: "KI & LangChain", icon: "database", group: &["transform"], description: "Speichert Konversationshistorie pro Session-ID.", inputs: &[], outputs: &["ai_memory"], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatOllama", display_name: "Conrad KI Chat Model", category: "KI & LangChain", icon: "cpu", group: &["transform"], description: "Bindet lokale Conrad KI Engine datenschutzkonform ein.", inputs: &[], outputs: &["ai_languageModel"], credential: Some("ollamaApi"), usable_as_tool: false, properties: props_llm },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatOpenAi", display_name: "OpenAI-Kompatibel Chat Model", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "OpenAI-kompatibles Chat-Modell (lokale Engine / vLLM).", inputs: &[], outputs: &["ai_languageModel"], credential: Some("openAiApi"), usable_as_tool: false, properties: props_llm },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatAnthropic", display_name: "Anthropic Chat Model", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "Chat-Modell Sub-Node.", inputs: &[], outputs: &["ai_languageModel"], credential: Some("anthropicApi"), usable_as_tool: false, properties: props_llm },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.lmChatGoogleGemini", display_name: "Google Gemini Chat Model", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "Sprachmodell Sub-Node.", inputs: &[], outputs: &["ai_languageModel"], credential: Some("googlePalmApi"), usable_as_tool: false, properties: props_llm },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.memoryBufferWindow", display_name: "Simple Memory", category: "KI & LangChain", icon: "database", group: &["transform"], description: "Speichert Konversationshistorie pro Session-ID.", inputs: &[], outputs: &["ai_memory"], credential: None, usable_as_tool: false, properties: props_memory },
         NodeSpec { name: "@n8n/n8n-nodes-langchain.toolHttpRequest", display_name: "HTTP Request Tool", category: "KI & LangChain", icon: "wrench", group: &["transform"], description: "Gibt dem AI Agent gezielten Zugriff auf definierte REST-APIs.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: props_http_clean },
         NodeSpec { name: "@n8n/n8n-nodes-langchain.toolCode", display_name: "Custom Code Tool", category: "KI & LangChain", icon: "wrench", group: &["transform"], description: "Stellt QuickJS/Python-Code als aufrufbares Agent-Tool bereit.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: props_code },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.toolWorkflow", display_name: "Sub-Workflow Tool", category: "KI & LangChain", icon: "wrench", group: &["transform"], description: "Fuehrt einen Sub-Workflow als Tool des AI Agent aus.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: props_execute_workflow },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.toolCalculator", display_name: "Calculator Tool", category: "KI & LangChain", icon: "calculator", group: &["transform"], description: "Deterministischer Rechner als Tool fuer KI-Agenten.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: Vec::new },
-        NodeSpec { name: "@n8n/n8n-nodes-langchain.mcpClientTool", display_name: "MCP Client Tool", category: "KI & LangChain", icon: "plug", group: &["transform"], description: "Verbindet Conrad CRM & externe MCP-Tools direkt mit dem AI Agent.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.toolWorkflow", display_name: "Sub-Workflow Tool", category: "KI & LangChain", icon: "wrench", group: &["transform"], description: "Führt einen Sub-Workflow als Tool des AI Agent aus.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: props_execute_workflow },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.toolCalculator", display_name: "Calculator Tool", category: "KI & LangChain", icon: "calculator", group: &["transform"], description: "Deterministischer Rechner als Tool für KI-Agenten.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: Vec::new },
+        NodeSpec { name: "@n8n/n8n-nodes-langchain.mcpClientTool", display_name: "MCP Client Tool", category: "KI & LangChain", icon: "plug", group: &["transform"], description: "Verbindet Conrad CRM & externe MCP-Tools direkt mit dem AI Agent.", inputs: &[], outputs: &["ai_tool"], credential: None, usable_as_tool: false, properties: props_twenty_crm },
 
-        // Integrationen (mit Draft-Schutz fuer E-Mail/Messaging)
-        NodeSpec { name: "n8n-nodes-base.emailSend", display_name: "E-Mail senden / Entwurf (SMTP)", category: "Integrationen", icon: "mail", group: &["output"], description: "Erstellt sichere E-Mail-Entwuerfe ueber das Conrad-CRM Entwurfsmodul (kein Blindversand).", inputs: &["main"], outputs: &["main"], credential: Some("smtp"), usable_as_tool: true, properties: props_email },
-        NodeSpec { name: "n8n-nodes-base.gmail", display_name: "Gmail", category: "Integrationen", icon: "mail", group: &["output"], description: "Liest E-Mails und speichert Antwort-Entwuerfe in Gmail.", inputs: &["main"], outputs: &["main"], credential: Some("gmailOAuth2"), usable_as_tool: true, properties: props_email },
-        NodeSpec { name: "n8n-nodes-base.microsoftOutlook", display_name: "Microsoft Outlook", category: "Integrationen", icon: "mail", group: &["output"], description: "Verwaltet Outlook-Nachrichten und speichert Entwuerfe.", inputs: &["main"], outputs: &["main"], credential: Some("microsoftOutlookOAuth2Api"), usable_as_tool: true, properties: props_email },
-        NodeSpec { name: "n8n-nodes-base.slack", display_name: "Slack", category: "Integrationen", icon: "hash", group: &["output"], description: "Slack-Kanaele abfragen und Nachrichten vorbereiten.", inputs: &["main"], outputs: &["main"], credential: Some("slackApi"), usable_as_tool: true, properties: props_generic_op },
+        // Integrationen (mit Draft-Schutz für E-Mail/Messaging)
+        NodeSpec { name: "n8n-nodes-base.emailSend", display_name: "E-Mail senden / Entwurf (SMTP)", category: "Integrationen", icon: "mail", group: &["output"], description: "Erstellt sichere E-Mail-Entwürfe über das Conrad-CRM Entwurfsmodul (kein Blindversand).", inputs: &["main"], outputs: &["main"], credential: Some("smtp"), usable_as_tool: true, properties: props_email },
+        NodeSpec { name: "n8n-nodes-base.gmail", display_name: "Gmail", category: "Integrationen", icon: "mail", group: &["output"], description: "Liest E-Mails und speichert Antwort-Entwürfe in Gmail.", inputs: &["main"], outputs: &["main"], credential: Some("gmailOAuth2"), usable_as_tool: true, properties: props_email },
+        NodeSpec { name: "n8n-nodes-base.microsoftOutlook", display_name: "Microsoft Outlook", category: "Integrationen", icon: "mail", group: &["output"], description: "Verwaltet Outlook-Nachrichten und speichert Entwürfe.", inputs: &["main"], outputs: &["main"], credential: Some("microsoftOutlookOAuth2Api"), usable_as_tool: true, properties: props_email },
+        NodeSpec { name: "n8n-nodes-base.slack", display_name: "Slack", category: "Integrationen", icon: "hash", group: &["output"], description: "Slack-Kanäle abfragen und Nachrichten vorbereiten.", inputs: &["main"], outputs: &["main"], credential: Some("slackApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.telegram", display_name: "Telegram", category: "Integrationen", icon: "send", group: &["output"], description: "Telegram Bot API Integration (mit Draft-Schutz).", inputs: &["main"], outputs: &["main"], credential: Some("telegramApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.discord", display_name: "Discord", category: "Integrationen", icon: "message-circle", group: &["output"], description: "Discord Bot & Webhook Integration.", inputs: &["main"], outputs: &["main"], credential: Some("discordWebhookApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.postgres", display_name: "PostgreSQL", category: "Integrationen", icon: "database", group: &["input"], description: "SQL-Abfragen und Synchronisation.", inputs: &["main"], outputs: &["main"], credential: Some("postgres"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.supabase", display_name: "Supabase", category: "Integrationen", icon: "database", group: &["input"], description: "Supabase Tabellen, Auth und Edge Integration.", inputs: &["main"], outputs: &["main"], credential: Some("supabaseApi"), usable_as_tool: true, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.googleSheets", display_name: "Google Sheets", category: "Integrationen", icon: "grid", group: &["input"], description: "Tabellenblaetter lesen, anhaengen und aktualisieren.", inputs: &["main"], outputs: &["main"], credential: Some("googleSheetsOAuth2Api"), usable_as_tool: true, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.googleSheets", display_name: "Google Sheets", category: "Integrationen", icon: "grid", group: &["input"], description: "Tabellenblätter lesen, anhängen und aktualisieren.", inputs: &["main"], outputs: &["main"], credential: Some("googleSheetsOAuth2Api"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.googleDrive", display_name: "Google Drive", category: "Integrationen", icon: "hard-drive", group: &["input"], description: "Dateien und Ordner in Google Drive verwalten.", inputs: &["main"], outputs: &["main"], credential: Some("googleDriveOAuth2Api"), usable_as_tool: true, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.googleCalendar", display_name: "Google Calendar", category: "Integrationen", icon: "calendar", group: &["input"], description: "Termine und Verfuegbarkeiten lesen und anlegen.", inputs: &["main"], outputs: &["main"], credential: Some("googleCalendarOAuth2Api"), usable_as_tool: true, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.googleCalendar", display_name: "Google Calendar", category: "Integrationen", icon: "calendar", group: &["input"], description: "Termine und Verfügbarkeiten lesen und anlegen.", inputs: &["main"], outputs: &["main"], credential: Some("googleCalendarOAuth2Api"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.notion", display_name: "Notion", category: "Integrationen", icon: "book-open", group: &["input"], description: "Notion-Datenbanken und Seiten lesen/aktualisieren.", inputs: &["main"], outputs: &["main"], credential: Some("notionApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.airtable", display_name: "Airtable", category: "Integrationen", icon: "table", group: &["input"], description: "Airtable Basen und Records verwalten.", inputs: &["main"], outputs: &["main"], credential: Some("airtableTokenApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.hubspot", display_name: "HubSpot", category: "Integrationen", icon: "users", group: &["input"], description: "Kontakte, Firmen und Deals im CRM verwalten.", inputs: &["main"], outputs: &["main"], credential: Some("hubspotApi"), usable_as_tool: true, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.twentyCrm", display_name: "Conrad CRM", category: "Integrationen", icon: "briefcase", group: &["input"], description: "Direkter Zugriff auf lokale Conrad CRM Objekte (Firmen, Personen, Deals, Aufgaben).", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.twentyCrm", display_name: "Conrad CRM", category: "Integrationen", icon: "briefcase", group: &["input"], description: "Direkter CRUD-Zugriff auf lokale Conrad CRM Objekte (Firmen, Personen, Deals, Aufgaben, Notizen).", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: true, properties: props_twenty_crm },
         NodeSpec { name: "n8n-nodes-base.github", display_name: "GitHub", category: "Integrationen", icon: "git-branch", group: &["output"], description: "Repositories, Issues und Pull Requests verwalten.", inputs: &["main"], outputs: &["main"], credential: Some("githubApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.linear", display_name: "Linear", category: "Integrationen", icon: "check-circle", group: &["output"], description: "Linear Issues und Sprints steuern.", inputs: &["main"], outputs: &["main"], credential: Some("linearApi"), usable_as_tool: true, properties: props_generic_op },
         NodeSpec { name: "n8n-nodes-base.stripe", display_name: "Stripe", category: "Integrationen", icon: "credit-card", group: &["output"], description: "Kunden, Rechnungen und Abos abrufen (mit Schreibschutz).", inputs: &["main"], outputs: &["main"], credential: Some("stripeApi"), usable_as_tool: true, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.openai", display_name: "OpenAI", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "Chat Completions, Embeddings und strukturierte Extraktion.", inputs: &["main"], outputs: &["main"], credential: Some("openAiApi"), usable_as_tool: true, properties: props_llm },
-        NodeSpec { name: "n8n-nodes-base.ollama", display_name: "Ollama (Lokal)", category: "KI & LangChain", icon: "cpu", group: &["transform"], description: "Direkte Inferenz gegen lokales Ollama / Kolibri / Gemma.", inputs: &["main"], outputs: &["main"], credential: Some("ollamaApi"), usable_as_tool: true, properties: props_llm },
-        NodeSpec { name: "n8n-nodes-base.executeCommand", display_name: "Execute Command (Eingeschraenkt)", category: "Kern", icon: "terminal", group: &["transform"], description: "Fuehrt freigegebene Systemkommandos kontrolliert aus.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
-        NodeSpec { name: "n8n-nodes-base.readWriteFile", display_name: "Read/Write Files from Disk", category: "Dateien & Krypto", icon: "folder", group: &["transform"], description: "Liest und schreibt Dateien innerhalb des Arbeitsverzeichnisses.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_generic_op },
+        NodeSpec { name: "n8n-nodes-base.openai", display_name: "OpenAI-Kompatibel", category: "KI & LangChain", icon: "sparkles", group: &["transform"], description: "Chat Completions, Embeddings und strukturierte Extraktion.", inputs: &["main"], outputs: &["main"], credential: Some("openAiApi"), usable_as_tool: true, properties: props_llm },
+        NodeSpec { name: "n8n-nodes-base.ollama", display_name: "Conrad KI Engine (Lokal)", category: "KI & LangChain", icon: "cpu", group: &["transform"], description: "Direkte Inferenz gegen lokale Conrad KI Engine.", inputs: &["main"], outputs: &["main"], credential: Some("ollamaApi"), usable_as_tool: true, properties: props_llm },
+        NodeSpec { name: "n8n-nodes-base.executeCommand", display_name: "Execute Command (Eingeschränkt)", category: "Kern", icon: "terminal", group: &["transform"], description: "Führt freigegebene Systemkommandos kontrolliert aus.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_exec_cmd },
+        NodeSpec { name: "n8n-nodes-base.readWriteFile", display_name: "Read/Write Files from Disk", category: "Dateien & Krypto", icon: "folder", group: &["transform"], description: "Liest und schreibt Dateien innerhalb des Arbeitsverzeichnisses.", inputs: &["main"], outputs: &["main"], credential: None, usable_as_tool: false, properties: props_file_extract },
     ];
 
     // Synthesize *Tool variants for usable_as_tool nodes (exact n8n convention!)

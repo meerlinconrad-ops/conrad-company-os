@@ -1200,19 +1200,85 @@ pub async fn list_companies_handler(
     }
 }
 
+fn get_single_record_response<F>(
+    conn: &Connection,
+    sql: &str,
+    id: &str,
+    not_found_msg: &str,
+    mapper: F,
+) -> (StatusCode, Json<Value>)
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+{
+    match conn.query_row(sql, [id], mapper).optional() {
+        Ok(Some(v)) => (StatusCode::OK, Json(v)),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": not_found_msg}))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+    }
+}
+
 pub async fn get_company_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let conn = state.db.lock_conn();
-    let res = conn
-        .query_row("SELECT * FROM twenty_companies WHERE id = ?1", [&id], company_row_to_json)
-        .optional();
-    match res {
-        Ok(Some(v)) => (StatusCode::OK, Json(v)),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "Company not found"}))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
-    }
+    get_single_record_response(&conn, "SELECT * FROM twenty_companies WHERE id = ?1", &id, "Company not found", company_row_to_json)
+}
+
+pub async fn get_person_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = state.db.lock_conn();
+    get_single_record_response(
+        &conn,
+        "SELECT p.*, c.name AS company_name FROM twenty_people p LEFT JOIN twenty_companies c ON p.company_id = c.id WHERE p.id = ?1",
+        &id,
+        "Person not found",
+        person_row_to_json,
+    )
+}
+
+pub async fn get_opportunity_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = state.db.lock_conn();
+    get_single_record_response(
+        &conn,
+        "SELECT o.*, c.name AS company_name, TRIM(COALESCE(p.first_name,'') || ' ' || COALESCE(p.last_name,'')) AS contact_name FROM twenty_opportunities o LEFT JOIN twenty_companies c ON o.company_id = c.id LEFT JOIN twenty_people p ON o.point_of_contact_id = p.id WHERE o.id = ?1",
+        &id,
+        "Opportunity not found",
+        opportunity_row_to_json,
+    )
+}
+
+pub async fn get_note_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = state.db.lock_conn();
+    get_single_record_response(
+        &conn,
+        "SELECT n.*, c.name AS company_name FROM twenty_notes n LEFT JOIN twenty_companies c ON n.company_id = c.id WHERE n.id = ?1",
+        &id,
+        "Note not found",
+        note_row_to_json,
+    )
+}
+
+pub async fn get_task_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = state.db.lock_conn();
+    get_single_record_response(
+        &conn,
+        "SELECT t.*, c.name AS company_name FROM twenty_tasks t LEFT JOIN twenty_companies c ON t.company_id = c.id WHERE t.id = ?1",
+        &id,
+        "Task not found",
+        task_row_to_json,
+    )
 }
 
 pub fn create_company_internal(conn: &Connection, ws: &str, v: &Value) -> anyhow::Result<Value> {
@@ -2572,6 +2638,77 @@ pub fn twenty_n8n_tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "Twenty_Search_People",
+                "description": "Sucht Kontakte/Personen in Twenty CRM nach Name, E-Mail, Stadt oder Position.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Suchbegriff oder leer fuer alle Kontakte" },
+                        "limit": { "type": "integer", "description": "Maximale Trefferanzahl" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Twenty_Search_Opportunities",
+                "description": "Sucht Deals/Verkaufschancen in der Twenty CRM Pipeline (optional gefiltert nach Phase).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Suchbegriff oder leer fuer Pipeline-Uebersicht" },
+                        "stage": { "type": "string", "enum": ["NEW", "SCREENING", "MEETING", "PROPOSAL", "CUSTOMER"] },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Twenty_Search_Tasks",
+                "description": "Listet offene oder erledigte Aufgaben/Follow-ups in Twenty CRM.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "status": { "type": "string", "enum": ["TODO", "IN_PROGRESS", "DONE"] },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Twenty_Search_Notes",
+                "description": "Durchsucht gespeicherte Notizen und E-Mail-Entwuerfe in Twenty CRM.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "N8N_List_Workflows",
+                "description": "Listet verfuegbare Automatisierungs-Workflows aus Conrad Automation (/n8n).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "N8N_Execute_Workflow",
                 "description": "Startet einen lokalen Workflow in Conrad Automation.",
                 "parameters": {
@@ -2795,20 +2932,261 @@ pub fn extract_tool_calls_from_ollama(resp_json: &Value) -> Vec<ParsedToolCall> 
     out
 }
 
+fn normalize_german_due_at(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Bereits gueltiges ISO-Format
+    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.contains('T') {
+        return trimmed.to_string();
+    }
+    let low = trimmed.to_lowercase();
+    let berlin_now = Utc::now() + chrono::Duration::hours(1);
+    let day_offset = if low.contains("übermorgen") || low.contains("uebermorgen") {
+        Some(2i64)
+    } else if low.contains("morgen") {
+        Some(1i64)
+    } else if low.contains("nächste woche") || low.contains("naechste woche") {
+        Some(7i64)
+    } else if low.contains("heute") {
+        Some(0i64)
+    } else {
+        None
+    };
+
+    let Some(days) = day_offset else {
+        return trimmed.to_string();
+    };
+    let target_day = (berlin_now + chrono::Duration::days(days)).format("%Y-%m-%d").to_string();
+    let mut hour = 10u32;
+    let mut min = 0u32;
+    for tok in low.split_whitespace() {
+        let clean = tok.trim_end_matches("uhr").trim_matches(|c: char| c == ',' || c == '.');
+        if let Some((h, m)) = clean.split_once(':') {
+            if let (Ok(hh), Ok(mm)) = (h.parse::<u32>(), m.parse::<u32>()) {
+                if hh < 24 && mm < 60 {
+                    hour = hh;
+                    min = mm;
+                    break;
+                }
+            }
+        } else if (low.contains("uhr") || low.contains("um ")) && clean.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(hh) = clean.parse::<u32>() {
+                if hh < 24 {
+                    hour = hh;
+                    break;
+                }
+            }
+        }
+    }
+    format!("{}T{:02}:{:02}:00+01:00", target_day, hour, min)
+}
+
+fn clean_search_query(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for pfx in ["suchbegriff:", "query:", "suche:", "begriff:", "search:"] {
+        if let Some(rest) = s.get(..pfx.len()).and_then(|head| {
+            if head.eq_ignore_ascii_case(pfx) { s.get(pfx.len()..) } else { None }
+        }) {
+            s = rest.trim();
+        }
+    }
+    s
+}
+
+fn is_generic_crm_query(raw: &str) -> bool {
+    let cleaned = clean_search_query(raw);
+    let q = cleaned.trim().to_lowercase();
+    if q.is_empty() || q == "*" {
+        return true;
+    }
+    let toks: Vec<&str> = q.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    toks.is_empty()
+        || toks.iter().all(|tok| matches!(
+            *tok,
+            "alle" | "all" | "firmen" | "firma" | "unternehmen" | "company" | "companies"
+            | "kunden" | "kunde" | "top" | "icp" | "liste" | "list" | "übersicht" | "uebersicht" | "demo"
+            | "kontakte" | "kontakt" | "personen" | "person" | "people" | "contact" | "contacts"
+            | "deals" | "deal" | "opportunities" | "opportunity" | "pipeline" | "verkaufschancen"
+            | "aufgaben" | "aufgabe" | "tasks" | "task" | "todos" | "todo"
+            | "offen" | "offene" | "open" | "notizen" | "notiz" | "notes" | "note"
+            | "crm" | "im" | "in" | "der" | "die" | "das" | "und" | "sind" | "haben" | "wir"
+            | "zeige" | "show" | "gibt" | "gib" | "mir" | "suche" | "suchbegriff" | "search"
+        ))
+}
+
+fn canonical_crm_tool_name(name: &str) -> &str {
+    match name.trim() {
+        "Twenty_Search_Company" | "Twenty_Search_Companies" => "Twenty_Search_Companies",
+        "Twenty_Search_Person" | "Twenty_Search_People" | "Twenty_Search_Contact" | "Twenty_Search_Contacts" => "Twenty_Search_People",
+        "Twenty_Search_Opportunity" | "Twenty_Search_Opportunities" | "Twenty_Search_Deal" | "Twenty_Search_Deals" => "Twenty_Search_Opportunities",
+        "Twenty_Search_Task" | "Twenty_Search_Tasks" | "Twenty_Search_Todo" => "Twenty_Search_Tasks",
+        "Twenty_Search_Note" | "Twenty_Search_Notes" => "Twenty_Search_Notes",
+        "Twenty_Create_Tasks" => "Twenty_Create_Task",
+        "Twenty_Create_Notes" => "Twenty_Create_Note",
+        "Twenty_Create_People" | "Twenty_Create_Person" => "Twenty_Create_Person",
+        "Twenty_Create_Opportunities" | "Twenty_Create_Opportunity" => "Twenty_Create_Opportunity",
+        other => other,
+    }
+}
+
 pub async fn execute_single_crm_tool(
     db: &Database,
     ws: &str,
     tc: &ParsedToolCall,
 ) -> Value {
-    match tc.name.as_str() {
+    let canon_name = canonical_crm_tool_name(tc.name.as_str());
+    match canon_name {
         "Twenty_Search_Companies" => {
-            let query = tc.arguments.get("query").and_then(|x| x.as_str()).unwrap_or("");
+            let raw_q = clean_search_query(tc.arguments.get("query").and_then(|x| x.as_str()).unwrap_or(""));
             let limit = tc.arguments.get("limit").and_then(|x| x.as_i64()).unwrap_or(10).clamp(1, 30);
             let conn = db.lock_conn();
-            match query_companies_internal(&conn, ws, Some(query), limit, 0) {
+            let res = if is_generic_crm_query(raw_q) {
+                query_companies_internal(&conn, ws, None, limit, 0)
+            } else {
+                match query_companies_internal(&conn, ws, Some(raw_q), limit, 0) {
+                    Ok((items, total)) if items.is_empty() => {
+                        let mut fallback = Ok((items, total));
+                        for tok in raw_q.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+                            let tl = tok.to_lowercase();
+                            if tok.len() >= 4 && !matches!(tl.as_str(), "firma" | "firmen" | "unternehmen" | "suche" | "zeige" | "gmbh" | "alle") {
+                                if let Ok((fi, ft)) = query_companies_internal(&conn, ws, Some(tok), limit, 0) {
+                                    if !fi.is_empty() {
+                                        fallback = Ok((fi, ft));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        fallback
+                    }
+                    other => other,
+                }
+            };
+            match res {
                 Ok((items, total)) => json!({ "tool": tc.name, "ok": true, "totalCount": total, "items": items }),
                 Err(e) => json!({ "tool": tc.name, "ok": false, "error": e.to_string() }),
             }
+        }
+        "Twenty_Search_People" => {
+            let raw_q = tc.arguments.get("query").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let limit = tc.arguments.get("limit").and_then(|x| x.as_i64()).unwrap_or(15).clamp(1, 30);
+            let pat = if is_generic_crm_query(raw_q) { "%".to_string() } else { format!("%{}%", raw_q.replace('%', "")) };
+            let conn = db.lock_conn();
+            let mut items = Vec::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT p.*, c.name AS company_name FROM twenty_people p
+                 LEFT JOIN twenty_companies c ON p.company_id = c.id
+                 WHERE p.workspace = ?1 AND (p.first_name LIKE ?2 OR p.last_name LIKE ?2 OR p.email LIKE ?2 OR p.job_title LIKE ?2 OR p.city LIKE ?2 OR COALESCE(c.name,'') LIKE ?2)
+                 ORDER BY p.updated_at DESC LIMIT ?3",
+            ) {
+                if let Ok(mut rows) = st.query(params![ws, pat, limit]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = person_row_to_json(r) {
+                            items.push(v);
+                        }
+                    }
+                }
+            }
+            json!({ "tool": tc.name, "ok": true, "totalCount": items.len(), "items": items })
+        }
+        "Twenty_Search_Opportunities" => {
+            let raw_q = tc.arguments.get("query").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let stage_f = tc.arguments.get("stage").and_then(|x| x.as_str()).map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+            let limit = tc.arguments.get("limit").and_then(|x| x.as_i64()).unwrap_or(15).clamp(1, 30);
+            let pat = if is_generic_crm_query(raw_q) { "%".to_string() } else { format!("%{}%", raw_q.replace('%', "")) };
+            let conn = db.lock_conn();
+            let mut items = Vec::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT o.*, c.name AS company_name, TRIM(COALESCE(p.first_name,'') || ' ' || COALESCE(p.last_name,'')) AS contact_name
+                 FROM twenty_opportunities o
+                 LEFT JOIN twenty_companies c ON o.company_id = c.id
+                 LEFT JOIN twenty_people p ON o.point_of_contact_id = p.id
+                 WHERE o.workspace = ?1 AND (?2 IS NULL OR o.stage = ?2) AND (o.name LIKE ?3 OR o.stage LIKE ?3 OR COALESCE(c.name,'') LIKE ?3)
+                 ORDER BY o.updated_at DESC LIMIT ?4",
+            ) {
+                if let Ok(mut rows) = st.query(params![ws, stage_f, pat, limit]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = opportunity_row_to_json(r) {
+                            items.push(v);
+                        }
+                    }
+                }
+            }
+            json!({ "tool": tc.name, "ok": true, "totalCount": items.len(), "items": items })
+        }
+        "Twenty_Search_Tasks" => {
+            let raw_q = tc.arguments.get("query").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let status_f = tc.arguments.get("status").and_then(|x| x.as_str()).and_then(|s| {
+                match s.trim().to_uppercase().as_str() {
+                    "" | "ALL" | "ALLE" | "ANY" | "*" => None,
+                    "OPEN" | "OFFEN" | "OFFENE" => Some("__OPEN__".to_string()),
+                    other => Some(other.to_string()),
+                }
+            });
+            let limit = tc.arguments.get("limit").and_then(|x| x.as_i64()).unwrap_or(15).clamp(1, 30);
+            let pat = if is_generic_crm_query(raw_q) { "%".to_string() } else { format!("%{}%", raw_q.replace('%', "")) };
+            let conn = db.lock_conn();
+            let mut items = Vec::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT t.*, c.name AS company_name FROM twenty_tasks t
+                 LEFT JOIN twenty_companies c ON t.company_id = c.id
+                 WHERE t.workspace = ?1 AND (?2 IS NULL OR (?2 = '__OPEN__' AND t.status != 'DONE') OR t.status = ?2) AND (t.title LIKE ?3 OR t.body_markdown LIKE ?3 OR COALESCE(c.name,'') LIKE ?3)
+                 ORDER BY t.updated_at DESC LIMIT ?4",
+            ) {
+                if let Ok(mut rows) = st.query(params![ws, status_f, pat, limit]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = task_row_to_json(r) {
+                            items.push(v);
+                        }
+                    }
+                }
+            }
+            json!({ "tool": tc.name, "ok": true, "totalCount": items.len(), "items": items })
+        }
+        "Twenty_Search_Notes" => {
+            let raw_q = tc.arguments.get("query").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let limit = tc.arguments.get("limit").and_then(|x| x.as_i64()).unwrap_or(15).clamp(1, 30);
+            let pat = if is_generic_crm_query(raw_q) { "%".to_string() } else { format!("%{}%", raw_q.replace('%', "")) };
+            let conn = db.lock_conn();
+            let mut items = Vec::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT n.*, c.name AS company_name FROM twenty_notes n
+                 LEFT JOIN twenty_companies c ON n.company_id = c.id
+                 WHERE n.workspace = ?1 AND (n.title LIKE ?2 OR n.body_markdown LIKE ?2 OR COALESCE(c.name,'') LIKE ?2)
+                 ORDER BY n.updated_at DESC LIMIT ?3",
+            ) {
+                if let Ok(mut rows) = st.query(params![ws, pat, limit]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(v) = note_row_to_json(r) {
+                            items.push(v);
+                        }
+                    }
+                }
+            }
+            json!({ "tool": tc.name, "ok": true, "totalCount": items.len(), "items": items })
+        }
+        "N8N_List_Workflows" => {
+            let limit = tc.arguments.get("limit").and_then(|x| x.as_i64()).unwrap_or(20).clamp(1, 50);
+            let conn = db.lock_conn();
+            let mut items = Vec::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT id, name, active, execution_count, COALESCE(last_executed_at, '') FROM n8n_workflows ORDER BY updated_at DESC LIMIT ?1",
+            ) {
+                if let Ok(mut rows) = st.query(params![limit]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        items.push(json!({
+                            "id": r.get::<_, String>(0).unwrap_or_default(),
+                            "name": r.get::<_, String>(1).unwrap_or_default(),
+                            "active": r.get::<_, i64>(2).unwrap_or(0) != 0,
+                            "executionCount": r.get::<_, i64>(3).unwrap_or(0),
+                            "lastExecutedAt": r.get::<_, String>(4).unwrap_or_default()
+                        }));
+                    }
+                }
+            }
+            json!({ "tool": tc.name, "ok": true, "totalCount": items.len(), "items": items })
         }
         "Twenty_Create_Person" => {
             let conn = db.lock_conn();
@@ -2832,8 +3210,19 @@ pub async fn execute_single_crm_tool(
             }
         }
         "Twenty_Create_Task" => {
+            let mut args = tc.arguments.clone();
+            let raw_due_opt = ["dueAt", "due_at", "dueDate", "due", "date"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+                .map(String::from);
+            if let Some(raw_due) = raw_due_opt {
+                let parsed_due = normalize_german_due_at(&raw_due);
+                if let Some(m) = args.as_object_mut() {
+                    m.insert("dueAt".into(), json!(parsed_due));
+                }
+            }
             let conn = db.lock_conn();
-            match create_task_internal(&conn, ws, &tc.arguments) {
+            match create_task_internal(&conn, ws, &args) {
                 Ok(t) => json!({ "tool": tc.name, "ok": true, "task": t }),
                 Err(e) => json!({ "tool": tc.name, "ok": false, "error": e.to_string() }),
             }
@@ -2955,15 +3344,29 @@ async fn finalize_agent_response(
     ws: &str,
     model: &str,
     user_msg: &str,
-    url: &str,
-    sys_prompt: &str,
+    _url: &str,
+    _sys_prompt: &str,
     raw: Value,
     started: std::time::Instant,
 ) -> (StatusCode, Json<Value>) {
     let tool_calls = extract_tool_calls_from_ollama(&raw);
     let mut tool_results = Vec::new();
     for tc in &tool_calls {
-        tool_results.push(execute_single_crm_tool(db, ws, tc).await);
+        let mut eff_tc = tc.clone();
+        if canonical_crm_tool_name(&eff_tc.name) == "Twenty_Create_Task" {
+            let has_due = ["dueAt", "due_at", "dueDate", "due", "date"].iter().any(|k| {
+                eff_tc.arguments.get(*k).and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+            });
+            if !has_due {
+                let inferred = normalize_german_due_at(user_msg);
+                if inferred != user_msg.trim() {
+                    if let Some(m) = eff_tc.arguments.as_object_mut() {
+                        m.insert("dueAt".into(), json!(inferred));
+                    }
+                }
+            }
+        }
+        tool_results.push(execute_single_crm_tool(db, ws, &eff_tc).await);
     }
 
     let mut reply_text = raw
@@ -2976,52 +3379,7 @@ async fn finalize_agent_response(
     }
 
     if !tool_calls.is_empty() && reply_text.is_empty() {
-        let mut msgs = vec![
-            json!({ "role": "system", "content": sys_prompt }),
-            json!({ "role": "user", "content": user_msg }),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": tool_calls.iter().map(|tc| json!({
-                    "type": "function",
-                    "function": { "name": tc.name, "arguments": tc.arguments }
-                })).collect::<Vec<_>>()
-            }),
-        ];
-        for (idx, tr) in tool_results.iter().enumerate() {
-            let tc_name = tool_calls.get(idx).map(|t| t.name.as_str()).unwrap_or("tool");
-            msgs.push(json!({
-                "role": "tool",
-                "name": tc_name,
-                "content": tr.to_string()
-            }));
-        }
-        let synth_payload = json!({
-            "model": model,
-            "stream": false,
-            "think": false,
-            "options": { "temperature": 0.1, "num_ctx": 4096, "num_predict": 256 },
-            "messages": msgs
-        });
-        if let Ok(r2) = http_client().post(url).json(&synth_payload).send().await {
-            if let Ok(v2) = r2.json::<Value>().await {
-                let candidate = v2
-                    .pointer("/message/content")
-                    .and_then(|x| x.as_str())
-                    .map(strip_think_tags)
-                    .unwrap_or_default();
-                if !candidate.contains("<start_function_call>") && !candidate.contains("<tool_call>") {
-                    reply_text = candidate;
-                }
-            }
-        }
-        if reply_text.is_empty() {
-            reply_text = format!(
-                "{} Tool(s) ausgefuehrt: {}",
-                tool_calls.len(),
-                tool_calls.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
-            );
-        }
+        reply_text = format_crm_tool_summary(&tool_calls, &tool_results);
     }
 
     (
@@ -3036,6 +3394,147 @@ async fn finalize_agent_response(
             "elapsedMs": started.elapsed().as_millis() as i64
         })),
     )
+}
+
+pub fn format_crm_tool_summary(tool_calls: &[ParsedToolCall], tool_results: &[Value]) -> String {
+    let mut lines = Vec::new();
+    for (idx, tr) in tool_results.iter().enumerate() {
+        let name = tr.get("tool").and_then(|x| x.as_str())
+            .or_else(|| tool_calls.get(idx).map(|t| t.name.as_str()))
+            .unwrap_or("Tool");
+        let ok = tr.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        if !ok {
+            let err = tr.get("error").and_then(|x| x.as_str()).unwrap_or("Unbekannter Fehler");
+            lines.push(format!("• {} fehlgeschlagen: {}", name, err));
+            continue;
+        }
+        match canonical_crm_tool_name(name) {
+            "Twenty_Search_Companies" => {
+                let total = tr.get("totalCount").and_then(|x| x.as_i64()).unwrap_or(0);
+                let items = tr.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    lines.push("Keine passenden Unternehmen gefunden.".to_string());
+                } else {
+                    lines.push(format!("Gefundene Unternehmen ({} gesamt, {} angezeigt):", total, items.len()));
+                    for c in items.iter().take(8) {
+                        let cname = c.get("name").and_then(|x| x.as_str()).unwrap_or("Unbenannt");
+                        let city = c.get("address").and_then(|a| a.get("addressCity")).and_then(|x| x.as_str()).unwrap_or("");
+                        let dom = c.get("domainName").and_then(|d| d.get("primaryLinkLabel")).and_then(|x| x.as_str()).unwrap_or("");
+                        let mut meta = Vec::new();
+                        if !city.is_empty() { meta.push(city); }
+                        if !dom.is_empty() { meta.push(dom); }
+                        if meta.is_empty() {
+                            lines.push(format!("  - {}", cname));
+                        } else {
+                            lines.push(format!("  - {} ({})", cname, meta.join(" · ")));
+                        }
+                    }
+                }
+            }
+            "Twenty_Search_People" => {
+                let items = tr.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    lines.push("Keine passenden Kontakte gefunden.".to_string());
+                } else {
+                    lines.push(format!("Gefundene Kontakte ({}):", items.len()));
+                    for p in items.iter().take(8) {
+                        let fn_ = p.pointer("/name/firstName").and_then(|x| x.as_str()).unwrap_or("");
+                        let ln_ = p.pointer("/name/lastName").and_then(|x| x.as_str()).unwrap_or("");
+                        let mail = p.pointer("/emails/primaryEmail").and_then(|x| x.as_str()).unwrap_or("");
+                        let co = p.pointer("/company/name").and_then(|x| x.as_str()).unwrap_or("");
+                        lines.push(format!("  - {} {} ({})", fn_, ln_, [mail, co].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")));
+                    }
+                }
+            }
+            "Twenty_Search_Opportunities" => {
+                let items = tr.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    lines.push("Keine Deals gefunden.".to_string());
+                } else {
+                    lines.push(format!("Gefundene Verkaufschancen ({}):", items.len()));
+                    for o in items.iter().take(8) {
+                        let on = o.get("name").and_then(|x| x.as_str()).unwrap_or("Deal");
+                        let st = o.get("stage").and_then(|x| x.as_str()).unwrap_or("");
+                        let eur = o.pointer("/amount/amountMicros").and_then(|x| x.as_i64()).unwrap_or(0) as f64 / 1_000_000.0;
+                        lines.push(format!("  - {} ({} · {:.0} €)", on, st, eur));
+                    }
+                }
+            }
+            "Twenty_Search_Tasks" => {
+                let items = tr.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    lines.push("Keine Aufgaben gefunden.".to_string());
+                } else {
+                    lines.push(format!("Aufgaben ({}):", items.len()));
+                    for t in items.iter().take(8) {
+                        let tt = t.get("title").and_then(|x| x.as_str()).unwrap_or("Aufgabe");
+                        let st = t.get("status").and_then(|x| x.as_str()).unwrap_or("TODO");
+                        lines.push(format!("  - [{}] {}", st, tt));
+                    }
+                }
+            }
+            "Twenty_Search_Notes" => {
+                let items = tr.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    lines.push("Keine Notizen gefunden.".to_string());
+                } else {
+                    lines.push(format!("Notizen ({}):", items.len()));
+                    for n in items.iter().take(8) {
+                        let nt = n.get("title").and_then(|x| x.as_str()).unwrap_or("Notiz");
+                        lines.push(format!("  - {}", nt));
+                    }
+                }
+            }
+            "N8N_List_Workflows" => {
+                let items = tr.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                lines.push(format!("Conrad Automation Workflows ({}):", items.len()));
+                for w in items.iter().take(10) {
+                    let wn = w.get("name").and_then(|x| x.as_str()).unwrap_or("Workflow");
+                    let wid = w.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let act = if w.get("active").and_then(|x| x.as_bool()).unwrap_or(false) { "aktiv" } else { "inaktiv" };
+                    lines.push(format!("  - {} [{}] (ID: {})", wn, act, wid));
+                }
+            }
+            "Twenty_Create_Task" => {
+                let title = tr.pointer("/task/title").and_then(|x| x.as_str()).unwrap_or("Aufgabe");
+                let due = tr.pointer("/task/dueAt").and_then(|x| x.as_str()).unwrap_or("");
+                if due.is_empty() {
+                    lines.push(format!("Aufgabe erstellt: {}", title));
+                } else {
+                    lines.push(format!("Aufgabe erstellt: {} (Fällig: {})", title, due));
+                }
+            }
+            "Twenty_Create_Note" => {
+                let title = tr.pointer("/note/title").and_then(|x| x.as_str()).unwrap_or("Notiz");
+                lines.push(format!("Notiz erstellt: {}", title));
+            }
+            "Twenty_Create_Person" => {
+                let fn_ = tr.pointer("/person/name/firstName").and_then(|x| x.as_str()).unwrap_or("");
+                let ln_ = tr.pointer("/person/name/lastName").and_then(|x| x.as_str()).unwrap_or("");
+                lines.push(format!("Kontakt erstellt: {} {}", fn_, ln_).trim().to_string());
+            }
+            "Twenty_Create_Opportunity" => {
+                let oname = tr.pointer("/opportunity/name").and_then(|x| x.as_str()).unwrap_or("Deal");
+                let stage = tr.pointer("/opportunity/stage").and_then(|x| x.as_str()).unwrap_or("");
+                lines.push(format!("Verkaufschance erstellt: {} ({})", oname, stage));
+            }
+            "Gmail_Create_Draft" => {
+                let to = tr.get("to").and_then(|x| x.as_str()).unwrap_or("");
+                let subj = tr.get("subject").and_then(|x| x.as_str()).unwrap_or("");
+                lines.push(format!("E-Mail-Entwurf gespeichert (draftOnly=true) an {}: {}", to, subj));
+            }
+            "N8N_Execute_Workflow" => {
+                let st = tr.pointer("/execution/status").and_then(|x| x.as_str()).unwrap_or("done");
+                lines.push(format!("Workflow ausgeführt (Status: {})", st));
+            }
+            _ => lines.push(format!("{} ausgeführt.", name)),
+        }
+    }
+    if lines.is_empty() {
+        "Aktion ausgeführt.".to_string()
+    } else {
+        lines.join("\n")
+    }
 }
 
 fn read_proc_kb_field(path: &str, key: &str) -> i64 {

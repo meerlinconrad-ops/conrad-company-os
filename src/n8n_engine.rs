@@ -372,7 +372,7 @@ pub fn reset_demo_n8n(db: &Database) -> anyhow::Result<Value> {
             ]),
             vec![
                 json!({"konto": "4980", "bezeichnung": "Sonstiger Betriebsbedarf", "steuersatz": 19}),
-                json!({"konto": "4930", "bezeichnung": "Buerobedarf & Software", "steuersatz": 19}),
+                json!({"konto": "4930", "bezeichnung": "Bürobedarf & Software", "steuersatz": 19}),
                 json!({"konto": "4950", "bezeichnung": "Rechts- und Beratungskosten", "steuersatz": 19}),
                 json!({"konto": "4600", "bezeichnung": "Werbekosten & Vertrieb", "steuersatz": 19}),
             ],
@@ -818,8 +818,24 @@ fn workflow_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 // =========================================================================
-// DAG Workflow Execution Engine
+// DAG Workflow Execution Engine + Schedule Ticker + Wait Pause/Resume
 // =========================================================================
+
+#[derive(Clone)]
+struct WaitResumeState {
+    exec_id: String,
+    wait_node: String,
+    payload: Value,
+    saved_node_outputs: HashMap<String, Vec<Value>>,
+    saved_trace_steps: Vec<Value>,
+}
+
+struct SplitBatchState {
+    next_batch_idx: usize,
+    batches: Vec<Vec<Value>>,
+    original_items: Vec<Value>,
+    processed_items: Vec<Value>,
+}
 
 pub async fn execute_workflow_by_id(
     db: &Database,
@@ -827,7 +843,200 @@ pub async fn execute_workflow_by_id(
     trigger_payload: Value,
     only_node: Option<&str>,
 ) -> anyhow::Result<Value> {
-    execute_workflow_with_depth(db, wf_id, trigger_payload, only_node, 0, None).await
+    execute_workflow_with_depth(db, wf_id, trigger_payload, only_node, 0, None, None).await
+}
+
+fn cron_field_matches(expr: &str, val: u32) -> bool {
+    let e = expr.trim();
+    if e == "*" {
+        return true;
+    }
+    for part in e.split(',') {
+        let p = part.trim();
+        if let Some(step_str) = p.strip_prefix("*/") {
+            if let Ok(step) = step_str.parse::<u32>() {
+                if step > 0 && val % step == 0 {
+                    return true;
+                }
+            }
+        } else if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if val >= start && val <= end {
+                    return true;
+                }
+            }
+        } else if let Ok(num) = p.parse::<u32>() {
+            if val == num {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cron_matches_now(cron: &str, dt: &DateTime<chrono_tz::Tz>) -> bool {
+    use chrono::{Datelike, Timelike};
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() < 5 {
+        return false;
+    }
+    let dow = dt.weekday().num_days_from_sunday();
+    cron_field_matches(parts[0], dt.minute())
+        && cron_field_matches(parts[1], dt.hour())
+        && cron_field_matches(parts[2], dt.day())
+        && cron_field_matches(parts[3], dt.month())
+        && (cron_field_matches(parts[4], dow) || (dow == 0 && cron_field_matches(parts[4], 7)))
+}
+
+fn is_schedule_due(params: &Value, tz_str: &str, last_exec: Option<&str>, now_utc: DateTime<Utc>) -> bool {
+    use chrono::Timelike;
+    let tz: chrono_tz::Tz = tz_str.parse().unwrap_or(chrono_tz::Europe::Berlin);
+    let now_local = now_utc.with_timezone(&tz);
+    let last_dt = last_exec.and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
+    let elapsed_secs = last_dt.map(|d| (now_utc - d).num_seconds()).unwrap_or(i64::MAX);
+    if elapsed_secs < 55 {
+        return false;
+    }
+
+    let intervals = params
+        .pointer("/rule/interval")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for rule in intervals {
+        let field = rule.get("field").and_then(|v| v.as_str()).unwrap_or("");
+        match field {
+            "cronExpression" => {
+                if let Some(expr) = rule.get("expression").and_then(|v| v.as_str()) {
+                    if cron_matches_now(expr, &now_local) {
+                        return true;
+                    }
+                }
+            }
+            "seconds" => {
+                let sec = rule.get("secondsInterval").and_then(|v| v.as_i64()).unwrap_or(60).max(60);
+                if elapsed_secs >= sec {
+                    return true;
+                }
+            }
+            "minutes" => {
+                let mins = rule.get("minutesInterval").and_then(|v| v.as_i64()).unwrap_or(5).max(1);
+                if elapsed_secs >= mins * 60 {
+                    return true;
+                }
+            }
+            "hours" => {
+                let hrs = rule.get("hoursInterval").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+                if let Some(m) = rule.get("triggerAtMinute").and_then(|v| v.as_u64()) {
+                    if now_local.minute() as u64 == m && elapsed_secs >= (hrs * 3600 - 90).max(55) {
+                        return true;
+                    }
+                } else if elapsed_secs >= hrs * 3600 {
+                    return true;
+                }
+            }
+            "days" => {
+                let days = rule.get("daysInterval").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+                if let Some(h) = rule.get("triggerAtHour").and_then(|v| v.as_u64()) {
+                    let m = rule.get("triggerAtMinute").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if now_local.hour() as u64 == h
+                        && now_local.minute() as u64 == m
+                        && elapsed_secs >= (days * 86400 - 120).max(55)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub async fn tick_schedule_triggers(db: &Database) {
+    let candidates: Vec<(String, String, Option<String>, Vec<Value>)> = {
+        let conn = db.lock_conn();
+        let mut out = Vec::new();
+        if let Ok(mut st) = conn.prepare(
+            "SELECT id, settings_json, last_executed_at, nodes_json FROM n8n_workflows WHERE active = 1",
+        ) {
+            if let Ok(mut rows) = st.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let id: String = r.get(0).unwrap_or_default();
+                    let sjson: String = r.get(1).unwrap_or_else(|_| "{}".into());
+                    let last_exec: Option<String> = r.get(2).ok().flatten();
+                    let njson: String = r.get(3).unwrap_or_else(|_| "[]".into());
+                    let tz = serde_json::from_str::<Value>(&sjson)
+                        .ok()
+                        .and_then(|v| v.get("timezone").and_then(|x| x.as_str()).map(String::from))
+                        .unwrap_or_else(|| "Europe/Berlin".to_string());
+                    if let Ok(Value::Array(nodes)) = serde_json::from_str::<Value>(&njson) {
+                        out.push((id, tz, last_exec, nodes));
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let now_utc = Utc::now();
+    for (wf_id, tz, last_exec, nodes) in candidates {
+        let mut due = false;
+        let mut trigger_name = String::new();
+        for n in &nodes {
+            if n["disabled"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let tp = n["type"].as_str().unwrap_or("");
+            if tp.ends_with(".scheduleTrigger") {
+                let params = n.get("parameters").cloned().unwrap_or_else(|| json!({}));
+                if is_schedule_due(&params, &tz, last_exec.as_deref(), now_utc) {
+                    due = true;
+                    trigger_name = n["name"].as_str().unwrap_or("Schedule Trigger").to_string();
+                    break;
+                }
+            }
+        }
+        if due {
+            let payload = json!({
+                "timestamp": now_utc.to_rfc3339(),
+                "triggeredBy": "scheduleTrigger",
+                "triggerNode": trigger_name,
+                "source": "Conrad Automation Scheduler"
+            });
+            if let Err(e) = execute_workflow_with_depth(db, &wf_id, payload, None, 0, None, None).await {
+                tracing::warn!("Schedule trigger failed for {}: {}", wf_id, e);
+            }
+        }
+    }
+}
+
+fn can_reach_without(
+    start: &str,
+    target: &str,
+    outgoing: &HashMap<String, Vec<(usize, String, usize)>>,
+) -> bool {
+    if start == target {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut q = VecDeque::new();
+    visited.insert(start.to_string());
+    q.push_back(start.to_string());
+    while let Some(u) = q.pop_front() {
+        if let Some(edges) = outgoing.get(&u) {
+            for (_, v, _) in edges {
+                if v == target {
+                    return true;
+                }
+                if visited.insert(v.clone()) {
+                    q.push_back(v.clone());
+                }
+            }
+        }
+    }
+    false
 }
 
 fn execute_workflow_with_depth<'a>(
@@ -837,10 +1046,11 @@ fn execute_workflow_with_depth<'a>(
     only_node: Option<&'a str>,
     depth: u8,
     retry_of: Option<&'a str>,
+    resume_state: Option<WaitResumeState>,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send + 'a>> {
     Box::pin(async move {
         if depth > 8 {
-            anyhow::bail!("Maximale Sub-Workflow Verschachtelungstiefe (8) ueberschritten");
+            anyhow::bail!("Maximale Sub-Workflow Verschachtelungstiefe (8) überschritten");
         }
 
         let wf = {
@@ -863,8 +1073,22 @@ fn execute_workflow_with_depth<'a>(
 
         let started_at = Utc::now();
         let started_iso = started_at.to_rfc3339();
-        let exec_id = Uuid::new_v4().to_string();
-        let mode = if only_node.is_some() { "manual_node" } else { "manual" };
+        let is_resume = resume_state.is_some();
+        let exec_id = resume_state
+            .as_ref()
+            .map(|r| r.exec_id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mode = if is_resume {
+            "webhook_resume"
+        } else if only_node.is_some() {
+            "manual_node"
+        } else if trigger_payload.get("triggeredBy").and_then(|v| v.as_str()) == Some("scheduleTrigger") {
+            "schedule"
+        } else if trigger_payload.get("webhookPath").is_some() {
+            "webhook"
+        } else {
+            "manual"
+        };
         let exec_meta = json!({
             "id": exec_id,
             "mode": mode,
@@ -875,6 +1099,7 @@ fn execute_workflow_with_depth<'a>(
         let mut node_map: HashMap<String, Value> = HashMap::new();
         let mut outgoing: HashMap<String, Vec<(usize, String, usize)>> = HashMap::new(); // src -> [(src_branch, dst_node, dst_port)]
         let mut incoming_count: HashMap<String, usize> = HashMap::new();
+        let mut ai_subnodes_for: HashMap<String, Vec<(String, Value)>> = HashMap::new();
 
         for n in &nodes {
             if let Some(name) = n.get("name").and_then(|v| v.as_str()) {
@@ -885,17 +1110,31 @@ fn execute_workflow_with_depth<'a>(
 
         if let Some(cobj) = connections.as_object() {
             for (src, conn_val) in cobj {
-                if let Some(main_arr) = conn_val.get("main").and_then(|v| v.as_array()) {
-                    for (branch_idx, branch_val) in main_arr.iter().enumerate() {
-                        if let Some(targets) = branch_val.as_array() {
+                if let Some(conn_types) = conn_val.as_object() {
+                    for (ctype, branches_val) in conn_types {
+                        let Some(branch_arr) = branches_val.as_array() else {
+                            continue;
+                        };
+                        for (branch_idx, bval) in branch_arr.iter().enumerate() {
+                            let Some(targets) = bval.as_array() else {
+                                continue;
+                            };
                             for t in targets {
-                                if let Some(dst) = t.get("node").and_then(|v| v.as_str()) {
-                                    let dst_port = t.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let Some(dst) = t.get("node").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let dst_port = t.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                if ctype == "main" {
                                     outgoing
                                         .entry(src.clone())
                                         .or_default()
                                         .push((branch_idx, dst.to_string(), dst_port));
                                     *incoming_count.entry(dst.to_string()).or_insert(0) += 1;
+                                } else if let Some(src_node_val) = node_map.get(src) {
+                                    ai_subnodes_for
+                                        .entry(dst.to_string())
+                                        .or_default()
+                                        .push((ctype.clone(), src_node_val.clone()));
                                 }
                             }
                         }
@@ -920,7 +1159,9 @@ fn execute_workflow_with_depth<'a>(
         let mut final_items: Vec<Value> = initial_items.clone();
         let mut status = "success".to_string();
         let mut error_msg: Option<String> = None;
+        let mut last_error_node: Option<String> = None;
         let mut webhook_response: Option<Value> = None;
+        let mut waiting_pause: Option<(String, Vec<Value>)> = None;
 
         if let Some(target_node_name) = only_node {
             // Einzelner Node-Test im NDV
@@ -931,6 +1172,8 @@ fn execute_workflow_with_depth<'a>(
             node_outputs.insert(target_node_name.to_string(), initial_items.clone());
             let mut port_map = HashMap::new();
             port_map.insert(0usize, initial_items.clone());
+            let empty_subs: Vec<(String, Value)> = Vec::new();
+            let subs = ai_subnodes_for.get(target_node_name).unwrap_or(&empty_subs);
             let started_n = Instant::now();
             match execute_node_with_flags(
                 db,
@@ -941,6 +1184,7 @@ fn execute_workflow_with_depth<'a>(
                 &node_outputs,
                 &vars,
                 &exec_meta,
+                subs,
                 depth,
                 &mut webhook_response,
             )
@@ -966,6 +1210,7 @@ fn execute_workflow_with_depth<'a>(
                 Err(e) => {
                     status = "error".to_string();
                     error_msg = Some(e.to_string());
+                    last_error_node = Some(target_node_name.to_string());
                     trace_steps.push(json!({
                         "node": target_node_name,
                         "type": n["type"],
@@ -976,48 +1221,123 @@ fn execute_workflow_with_depth<'a>(
                 }
             }
         } else {
-            // Queue-basierte DAG-Ausfuehrung inkl. Verzweigungen (IF/Switch/CompareDatasets)
+            // Queue-basierte DAG-Ausfuehrung inkl. Merge-Barriere, SplitInBatches-Schleifen & Wait-Pause/Resume
             let mut ready: VecDeque<String> = VecDeque::new();
             let mut visited_count: HashMap<String, usize> = HashMap::new();
+            let mut split_states: HashMap<String, SplitBatchState> = HashMap::new();
+            let mut deferred_spins: usize = 0;
 
-            for n in &nodes {
-                let name = n["name"].as_str().unwrap_or_default().to_string();
-                let tp = n["type"].as_str().unwrap_or_default().to_ascii_lowercase();
-                let in_deg = *incoming_count.get(&name).unwrap_or(&0);
-                if (tp.contains("trigger") || tp.ends_with(".webhook") || tp.ends_with(".formtrigger")) && in_deg == 0 {
-                    node_inputs_by_port.entry(name.clone()).or_default().insert(0, initial_items.clone());
-                    ready.push_back(name);
+            if let Some(rs) = resume_state.as_ref() {
+                node_outputs = rs.saved_node_outputs.clone();
+                trace_steps = rs.saved_trace_steps.clone();
+                let mut wait_items = node_outputs.get(&rs.wait_node).cloned().unwrap_or_else(|| vec![json!({})]);
+                for it in wait_items.iter_mut() {
+                    if let Some(m) = it.as_object_mut() {
+                        if let Some(p_obj) = rs.payload.as_object() {
+                            for (pk, pv) in p_obj {
+                                m.insert(pk.clone(), pv.clone());
+                            }
+                        }
+                        m.insert("body".into(), rs.payload.clone());
+                        m.insert("resumedPayload".into(), rs.payload.clone());
+                        m.insert("resumedAt".into(), json!(Utc::now().to_rfc3339()));
+                    }
                 }
-            }
-            if ready.is_empty() {
+                node_outputs.insert(rs.wait_node.clone(), wait_items.clone());
+                final_items = wait_items.clone();
+                trace_steps.push(json!({
+                    "node": rs.wait_node,
+                    "type": node_map.get(&rs.wait_node).and_then(|x| x.get("type")).cloned().unwrap_or(json!("n8n-nodes-base.wait")),
+                    "status": "success",
+                    "resumed": true,
+                    "durationMs": 1,
+                    "outputCount": wait_items.len(),
+                    "items": wait_items,
+                    "meta": {"resumedWebhook": true}
+                }));
+                if let Some(edges) = outgoing.get(&rs.wait_node) {
+                    for (src_branch, dst_node, dst_port) in edges {
+                        if *src_branch == 0 {
+                            node_inputs_by_port
+                                .entry(dst_node.clone())
+                                .or_default()
+                                .insert(*dst_port, wait_items.clone());
+                            if !ready.contains(dst_node) {
+                                ready.push_back(dst_node.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
                 for n in &nodes {
                     let name = n["name"].as_str().unwrap_or_default().to_string();
-                    if *incoming_count.get(&name).unwrap_or(&0) == 0 {
+                    let tp = n["type"].as_str().unwrap_or_default().to_ascii_lowercase();
+                    let in_deg = *incoming_count.get(&name).unwrap_or(&0);
+                    if (tp.contains("trigger") || tp.ends_with(".webhook") || tp.ends_with(".formtrigger")) && in_deg == 0 {
                         node_inputs_by_port.entry(name.clone()).or_default().insert(0, initial_items.clone());
                         ready.push_back(name);
                     }
                 }
+                if ready.is_empty() {
+                    for n in &nodes {
+                        let name = n["name"].as_str().unwrap_or_default().to_string();
+                        if *incoming_count.get(&name).unwrap_or(&0) == 0 {
+                            node_inputs_by_port.entry(name.clone()).or_default().insert(0, initial_items.clone());
+                            ready.push_back(name);
+                        }
+                    }
+                }
             }
 
+            let empty_subs: Vec<(String, Value)> = Vec::new();
             let mut total_steps = 0usize;
-            while let Some(cur_name) = ready.pop_front() {
-                total_steps += 1;
-                if total_steps > 200 {
-                    status = "error".to_string();
-                    error_msg = Some("Maximale Schrittanzahl (200) ueberschritten (Endlosschleife?)".to_string());
+            loop {
+                if ready.is_empty() {
+                    if let Some((sb_name, _)) = split_states.iter().next() {
+                        ready.push_back(sb_name.clone());
+                    } else {
+                        break;
+                    }
+                }
+                let Some(cur_name) = ready.pop_front() else {
                     break;
-                }
-                let visits = visited_count.entry(cur_name.clone()).or_insert(0);
-                *visits += 1;
-                if *visits > 25 {
-                    continue;
-                }
+                };
 
                 let Some(n) = node_map.get(&cur_name).cloned() else {
                     continue;
                 };
+                let cur_raw_type = n["type"].as_str().unwrap_or("");
+                let cur_short = cur_raw_type.trim_end_matches("Tool").split('.').last().unwrap_or("");
 
-                let port_map = node_inputs_by_port.get(&cur_name).cloned().unwrap_or_default();
+                // Multi-Input Barriere: warte bis vorgelagerte Zweige in `ready` fertig sind (ausser inside Loop)
+                let cur_in_deg = *incoming_count.get(&cur_name).unwrap_or(&0);
+                let is_join_node = matches!(cur_short, "merge" | "compareDatasets")
+                    || (cur_in_deg >= 2 && cur_short != "splitInBatches" && *visited_count.get(&cur_name).unwrap_or(&0) == 0);
+                if is_join_node
+                    && deferred_spins <= ready.len() + 2
+                    && ready.iter().any(|other| can_reach_without(other, &cur_name, &outgoing))
+                {
+                    deferred_spins += 1;
+                    ready.push_back(cur_name);
+                    continue;
+                }
+                deferred_spins = 0;
+
+                total_steps += 1;
+                if total_steps > 500 {
+                    status = "error".to_string();
+                    error_msg = Some("Maximale Schrittanzahl (500) überschritten (Endlosschleife?)".to_string());
+                    last_error_node = Some(cur_name.clone());
+                    break;
+                }
+                let visits = visited_count.entry(cur_name.clone()).or_insert(0);
+                *visits += 1;
+                let max_node_visits = if cur_short == "splitInBatches" { 100 } else { 30 };
+                if *visits > max_node_visits {
+                    continue;
+                }
+
+                let port_map = node_inputs_by_port.remove(&cur_name).unwrap_or_default();
                 let mut flat_items = port_map.get(&0).cloned().unwrap_or_default();
                 if flat_items.is_empty() {
                     for p_items in port_map.values() {
@@ -1028,44 +1348,106 @@ fn execute_workflow_with_depth<'a>(
                     flat_items = initial_items.clone();
                 }
 
-                // Vor Node-Ausfuehrung aktuellen Input auch als Node-Kontext verfuegbar machen
-                node_outputs.entry(cur_name.clone()).or_insert_with(|| flat_items.clone());
+                // Vor Node-Ausfuehrung aktuellen Input auch als Node-Kontext verfuegbar machen (bei Loops immer aktualisieren)
+                node_outputs.insert(cur_name.clone(), flat_items.clone());
 
                 let started_n = Instant::now();
-                match execute_node_with_flags(
-                    db,
-                    &n,
-                    &flat_items,
-                    &port_map,
-                    &wf_pin_data,
-                    &node_outputs,
-                    &vars,
-                    &exec_meta,
-                    depth,
-                    &mut webhook_response,
-                )
-                .await
-                {
+                let outcome_res = if cur_short == "splitInBatches" && !n["disabled"].as_bool().unwrap_or(false) {
+                    let size = n.pointer("/parameters/batchSize").and_then(|v| v.as_u64()).unwrap_or(10).max(1) as usize;
+                    let state_entry = split_states.entry(cur_name.clone()).or_insert_with(|| {
+                        let batches: Vec<Vec<Value>> = if flat_items.is_empty() {
+                            Vec::new()
+                        } else {
+                            flat_items.chunks(size).map(|c| c.to_vec()).collect()
+                        };
+                        SplitBatchState {
+                            next_batch_idx: 0,
+                            batches,
+                            original_items: flat_items.clone(),
+                            processed_items: Vec::new(),
+                        }
+                    });
+                    if state_entry.next_batch_idx > 0 && !flat_items.is_empty() && !state_entry.batches.is_empty() {
+                        state_entry.processed_items.extend(flat_items.clone());
+                    }
+                    if state_entry.next_batch_idx < state_entry.batches.len() {
+                        let idx_now = state_entry.next_batch_idx;
+                        let total_b = state_entry.batches.len();
+                        let cur_batch = state_entry.batches[idx_now].clone();
+                        state_entry.next_batch_idx += 1;
+                        Ok(NodeOutcome {
+                            branches: vec![vec![], cur_batch],
+                            pinned: false,
+                            meta: json!({"batchSize": size, "batchIndex": idx_now + 1, "totalBatches": total_b}),
+                        })
+                    } else {
+                        let done_items = if !state_entry.processed_items.is_empty() {
+                            state_entry.processed_items.clone()
+                        } else {
+                            state_entry.original_items.clone()
+                        };
+                        let total_b = state_entry.batches.len();
+                        split_states.remove(&cur_name);
+                        Ok(NodeOutcome {
+                            branches: vec![done_items, vec![]],
+                            pinned: false,
+                            meta: json!({"batchSize": size, "done": true, "totalBatches": total_b}),
+                        })
+                    }
+                } else {
+                    let subs = ai_subnodes_for.get(&cur_name).unwrap_or(&empty_subs);
+                    execute_node_with_flags(
+                        db,
+                        &n,
+                        &flat_items,
+                        &port_map,
+                        &wf_pin_data,
+                        &node_outputs,
+                        &vars,
+                        &exec_meta,
+                        subs,
+                        depth,
+                        &mut webhook_response,
+                    )
+                    .await
+                };
+
+                match outcome_res {
                     Ok(outcome) => {
                         let branch0 = outcome.branches.first().cloned().unwrap_or_default();
-                        node_outputs.insert(cur_name.clone(), branch0.clone());
+                        let primary_nonempty = outcome
+                            .branches
+                            .iter()
+                            .find(|b| !b.is_empty())
+                            .cloned()
+                            .unwrap_or_default();
+                        node_outputs.insert(cur_name.clone(), if branch0.is_empty() { primary_nonempty.clone() } else { branch0.clone() });
                         node_branches.insert(cur_name.clone(), outcome.branches.clone());
                         if !branch0.is_empty() {
                             final_items = branch0.clone();
+                        } else if !primary_nonempty.is_empty() {
+                            final_items = primary_nonempty.clone();
                         }
+                        let step_items = if !branch0.is_empty() { &branch0 } else { &primary_nonempty };
                         trace_steps.push(json!({
                             "node": cur_name,
                             "type": n["type"],
-                            "status": "success",
+                            "status": if outcome.meta.get("waitingWebhook").is_some() { "waiting" } else { "success" },
                             "pinned": outcome.pinned,
                             "durationMs": started_n.elapsed().as_millis() as i64,
-                            "outputCount": branch0.len(),
+                            "outputCount": step_items.len(),
                             "branches": outcome.branches,
-                            "items": branch0,
+                            "items": step_items,
                             "input": flat_items.first().cloned().unwrap_or_else(|| json!(flat_items)),
-                            "output": branch0.first().cloned().unwrap_or_else(|| json!(branch0)),
+                            "output": step_items.first().cloned().unwrap_or_else(|| json!(step_items)),
                             "meta": outcome.meta
                         }));
+
+                        if outcome.meta.get("waitingWebhook").and_then(|v| v.as_str()).is_some() {
+                            status = "waiting".to_string();
+                            waiting_pause = Some((cur_name.clone(), branch0.clone()));
+                            break;
+                        }
 
                         if let Some(edges) = outgoing.get(&cur_name) {
                             for (src_branch, dst_node, dst_port) in edges {
@@ -1088,6 +1470,7 @@ fn execute_workflow_with_depth<'a>(
                     Err(e) => {
                         status = "error".to_string();
                         error_msg = Some(format!("Node '{}': {}", cur_name, e));
+                        last_error_node = Some(cur_name.clone());
                         trace_steps.push(json!({
                             "node": cur_name,
                             "type": n["type"],
@@ -1115,31 +1498,87 @@ fn execute_workflow_with_depth<'a>(
 
         {
             let conn = db.lock_conn();
-            conn.execute(
-                "INSERT INTO n8n_executions (id, workflow_id, workflow_name, status, mode, started_at, finished_at, duration_ms, data_json, error_message, retry_of)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    exec_id,
-                    wf_id,
-                    wf_name,
-                    status,
-                    mode,
-                    started_iso,
-                    finished_iso,
-                    duration_ms,
-                    exec_data.to_string(),
-                    error_msg,
-                    retry_of
-                ],
-            )?;
+            if is_resume {
+                conn.execute(
+                    "UPDATE n8n_executions SET status = ?1, finished_at = ?2, duration_ms = ?3, data_json = ?4, error_message = ?5 WHERE id = ?6",
+                    params![
+                        status,
+                        finished_iso,
+                        duration_ms,
+                        exec_data.to_string(),
+                        error_msg,
+                        exec_id
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO n8n_executions (id, workflow_id, workflow_name, status, mode, started_at, finished_at, duration_ms, data_json, error_message, retry_of)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        exec_id,
+                        wf_id,
+                        wf_name,
+                        status,
+                        mode,
+                        started_iso,
+                        finished_iso,
+                        duration_ms,
+                        exec_data.to_string(),
+                        error_msg,
+                        retry_of
+                    ],
+                )?;
+            }
+            if let Some((wait_node, wait_items)) = waiting_pause.as_ref() {
+                let wait_blob = json!({
+                    "nodeOutputs": exec_data["nodeOutputs"],
+                    "steps": exec_data["steps"],
+                    "waitItems": wait_items
+                });
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO n8n_waiting_executions (execution_id, workflow_id, node_name, resume_payload_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![exec_id, wf_id, wait_node, wait_blob.to_string(), finished_iso],
+                );
+            }
             let _ = conn.execute(
                 "UPDATE n8n_workflows SET execution_count = execution_count + 1, last_executed_at = ?1 WHERE id = ?2",
                 params![finished_iso, wf_id],
             );
         }
 
+        // settings.errorWorkflow automatisch ausfuehren bei Workflow-Fehlern
+        let mut error_wf_exec_id: Option<String> = None;
+        if status == "error" && depth < 3 {
+            let err_wf_id = wf
+                .pointer("/settings/errorWorkflow")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !err_wf_id.is_empty() && err_wf_id != wf_id {
+                let err_payload = json!({
+                    "execution": {
+                        "id": exec_id,
+                        "mode": mode,
+                        "error": {
+                            "message": error_msg,
+                            "node": last_error_node
+                        }
+                    },
+                    "workflow": {
+                        "id": wf_id,
+                        "name": wf_name
+                    }
+                });
+                if let Ok(err_res) = execute_workflow_with_depth(db, &err_wf_id, err_payload, None, depth + 1, None, None).await {
+                    error_wf_exec_id = err_res.get("executionId").and_then(|v| v.as_str()).map(String::from);
+                }
+            }
+        }
+
         Ok(json!({
-            "ok": status == "success",
+            "ok": status == "success" || status == "waiting",
             "executionId": exec_id,
             "workflowId": wf_id,
             "workflowName": wf_name,
@@ -1154,6 +1593,7 @@ fn execute_workflow_with_depth<'a>(
             "input": initial_items.first().cloned().unwrap_or_else(|| json!(initial_items)),
             "output": final_items.first().cloned().unwrap_or_else(|| json!(final_items)),
             "webhookResponse": webhook_response,
+            "errorWorkflowExecutionId": error_wf_exec_id,
             "error": error_msg
         }))
     })
@@ -1174,6 +1614,7 @@ async fn execute_node_with_flags(
     node_outputs: &HashMap<String, Vec<Value>>,
     vars: &Value,
     exec_meta: &Value,
+    ai_subnodes: &[(String, Value)],
     depth: u8,
     webhook_response: &mut Option<Value>,
 ) -> anyhow::Result<NodeOutcome> {
@@ -1239,6 +1680,7 @@ async fn execute_node_with_flags(
             node_outputs,
             vars,
             exec_meta,
+            ai_subnodes,
             depth,
             webhook_response,
         )
@@ -1287,6 +1729,7 @@ async fn execute_node_inner(
     node_outputs: &HashMap<String, Vec<Value>>,
     vars: &Value,
     exec_meta: &Value,
+    ai_subnodes: &[(String, Value)],
     depth: u8,
     webhook_response: &mut Option<Value>,
 ) -> anyhow::Result<NodeOutcome> {
@@ -1385,7 +1828,7 @@ async fn execute_node_inner(
             anyhow::bail!("Execute Workflow: workflowId fehlt");
         }
         let payload = Value::Array(items.to_vec());
-        let sub_res = execute_workflow_with_depth(db, sub_id, payload, None, depth + 1, None).await?;
+        let sub_res = execute_workflow_with_depth(db, sub_id, payload, None, depth + 1, None, None).await?;
         let out_items = sub_res["finalItems"].as_array().cloned().unwrap_or_default();
         return Ok(NodeOutcome {
             branches: vec![out_items],
@@ -1979,29 +2422,262 @@ async fn execute_node_inner(
         }
     }
 
-    if matches!(short, "xml" | "html" | "markdown" | "compression" | "extractFromFile" | "convertToFile") {
+    if short == "rssFeedRead" {
+        let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let mut local = node_outputs.clone();
+        local.insert(node_name.to_string(), items.to_vec());
+        let url_val = eval_n8n_expression(raw_url, &local, node_name, 0, vars, exec_meta);
+        let url = value_to_str(&url_val).trim().to_string();
+        if url.is_empty() {
+            anyhow::bail!("RSS Read: Keine Feed-URL angegeben");
+        }
+        if let Ok(parsed) = reqwest::Url::parse(&url) {
+            if let Some(host) = parsed.host_str() {
+                if is_blocked_host(host) {
+                    anyhow::bail!("SSRF-Schutz: Zielhost '{}' ist blockiert", host);
+                }
+            }
+        }
+        let xml_text = http_client().get(&url).send().await?.text().await?;
+        let feed_items = parse_rss_or_atom(&xml_text);
+        return Ok(NodeOutcome {
+            branches: vec![feed_items],
+            pinned: false,
+            meta: json!({"rssUrl": url}),
+        });
+    }
+
+    if short == "executeCommand" {
         let mut out = Vec::with_capacity(items.len());
-        for it in items {
+        for (idx, it) in items.iter().enumerate() {
+            let mut local = node_outputs.clone();
+            local.insert(node_name.to_string(), items.to_vec());
+            let raw_cmd = params.get("command").and_then(|v| v.as_str()).unwrap_or("date -Iseconds");
+            let cmd_str = value_to_str(&eval_n8n_expression(raw_cmd, &local, node_name, idx, vars, exec_meta));
+            let res = run_safe_shell_command(&cmd_str).await?;
             let mut m = it.as_object().cloned().unwrap_or_default();
-            match short {
-                "convertToFile" => {
-                    m.insert("binaryBase64".into(), json!(B64.encode(it.to_string().as_bytes())));
-                    m.insert("mimeType".into(), json!("application/json"));
-                }
-                "compression" => {
-                    m.insert("compressedBase64".into(), json!(B64.encode(it.to_string().as_bytes())));
-                }
-                "markdown" => {
-                    let md = m.get("data").or_else(|| m.get("text")).and_then(|v| v.as_str()).unwrap_or("");
-                    m.insert("html".into(), json!(format!("<p>{}</p>", md)));
-                }
-                _ => {
-                    m.insert("parsedBy".into(), json!(short));
+            if let Some(obj) = res.as_object() {
+                for (k, v) in obj {
+                    m.insert(k.clone(), v.clone());
                 }
             }
             out.push(Value::Object(m));
         }
-        return Ok(NodeOutcome { branches: vec![out], pinned: false, meta: json!({}) });
+        return Ok(NodeOutcome { branches: vec![out], pinned: false, meta: json!({"executedCommand": true}) });
+    }
+
+    if matches!(short, "xml" | "html" | "markdown" | "compression" | "extractFromFile" | "convertToFile") {
+        let mut local = node_outputs.clone();
+        local.insert(node_name.to_string(), items.to_vec());
+        let mut out = Vec::with_capacity(items.len());
+
+        if short == "convertToFile" {
+            let op = params.get("operation").and_then(|v| v.as_str()).unwrap_or("toJson");
+            let bin_prop = params.get("binaryPropertyName").and_then(|v| v.as_str()).unwrap_or("data");
+            let delim = if op == "tsv" { '\t' } else { ',' };
+            let (bytes, mime, fname, preview): (Vec<u8>, &str, &str, String) = match op {
+                "csv" | "tsv" => {
+                    let s = serialize_csv_records(items, delim, true);
+                    let ext = if delim == '\t' { "tsv" } else { "csv" };
+                    let m = if delim == '\t' { "text/tab-separated-values" } else { "text/csv" };
+                    (s.as_bytes().to_vec(), m, if ext == "tsv" { "export.tsv" } else { "export.csv" }, s)
+                }
+                "toText" => {
+                    let src_field = params.get("sourceProperty").and_then(|v| v.as_str()).unwrap_or("data");
+                    let txt = items.iter().map(|it| get_nested_value(it, src_field).map(value_to_str).unwrap_or_else(|| it.to_string())).collect::<Vec<_>>().join("\n");
+                    (txt.as_bytes().to_vec(), "text/plain", "export.txt", txt)
+                }
+                "html" => {
+                    let html = items_to_html_table(items);
+                    (html.as_bytes().to_vec(), "text/html", "export.html", html)
+                }
+                _ => {
+                    let js = serde_json::to_string_pretty(items).unwrap_or_else(|_| "[]".into());
+                    (js.as_bytes().to_vec(), "application/json", "export.json", js)
+                }
+            };
+            let b64 = B64.encode(&bytes);
+            out.push(json!({
+                "binaryBase64": b64,
+                "mimeType": mime,
+                "fileName": fname,
+                "fileSize": bytes.len(),
+                "text": preview.chars().take(2000).collect::<String>(),
+                "binary": {
+                    bin_prop: {
+                        "data": b64,
+                        "mimeType": mime,
+                        "fileName": fname,
+                        "fileSize": bytes.len()
+                    }
+                }
+            }));
+            return Ok(NodeOutcome { branches: vec![out], pinned: false, meta: json!({"operation": op}) });
+        }
+
+        for (idx, it) in items.iter().enumerate() {
+            let mut m = it.as_object().cloned().unwrap_or_default();
+            match short {
+                "html" => {
+                    let op = params.get("operation").and_then(|v| v.as_str()).unwrap_or("extractHtmlContent");
+                    if op == "generateHtmlTemplate" {
+                        let tmpl = params.get("html").and_then(|v| v.as_str()).unwrap_or("");
+                        let rendered = value_to_str(&eval_n8n_expression(tmpl, &local, node_name, idx, vars, exec_meta));
+                        m.insert("html".into(), json!(rendered));
+                    } else if op == "convertToHtmlTable" {
+                        m.insert("html".into(), json!(items_to_html_table(&[it.clone()])));
+                    } else {
+                        let prop = params.get("dataPropertyName").and_then(|v| v.as_str()).unwrap_or("data");
+                        let html_src = get_nested_value(it, prop)
+                            .or_else(|| it.get("html"))
+                            .or_else(|| it.get("body"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let parsed_ev_val = params.get("extractionValues").and_then(|v| {
+                            if v.is_object() {
+                                Some(v.clone())
+                            } else {
+                                v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            }
+                        });
+                        if let Some(rules) = parsed_ev_val.as_ref().and_then(|ev| ev.get("values")).and_then(|v| v.as_array()) {
+                            for rule in rules {
+                                let key = rule.get("key").and_then(|v| v.as_str()).unwrap_or("value");
+                                let sel = rule.get("cssSelector").and_then(|v| v.as_str()).unwrap_or("p");
+                                let ret = rule.get("returnValue").and_then(|v| v.as_str()).unwrap_or("text");
+                                let attr = rule.get("attribute").and_then(|v| v.as_str()).unwrap_or("href");
+                                let ret_arr = rule.get("returnArray").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let vals = extract_css_selector(html_src, sel, ret, attr);
+                                if ret_arr {
+                                    m.insert(key.to_string(), json!(vals));
+                                } else {
+                                    m.insert(key.to_string(), json!(vals.first().cloned().unwrap_or_default()));
+                                }
+                            }
+                        } else {
+                            m.insert("text".into(), json!(strip_html_tags(html_src)));
+                        }
+                    }
+                    out.push(Value::Object(m));
+                }
+                "xml" => {
+                    let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("xmlToJson");
+                    let prop = params.get("dataPropertyName").and_then(|v| v.as_str()).unwrap_or("data");
+                    if mode == "jsonToXml" {
+                        let root = params.pointer("/options/rootName").and_then(|v| v.as_str()).unwrap_or("root");
+                        let src_val = m.get(prop).cloned().unwrap_or_else(|| it.clone());
+                        m.insert(prop.to_string(), json!(json_to_xml(root, &src_val)));
+                    } else {
+                        let xml_str = get_nested_value(it, prop).and_then(|v| v.as_str()).unwrap_or("");
+                        m.insert("data".into(), xml_to_json(xml_str));
+                    }
+                    out.push(Value::Object(m));
+                }
+                "markdown" => {
+                    let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("markdownToHtml");
+                    let dest = params.get("destinationKey").and_then(|v| v.as_str()).unwrap_or("data");
+                    let raw = params.get("markdown").or_else(|| params.get("html")).and_then(|v| v.as_str())
+                        .map(|s| value_to_str(&eval_n8n_expression(s, &local, node_name, idx, vars, exec_meta)))
+                        .unwrap_or_else(|| m.get("data").or_else(|| m.get("text")).or_else(|| m.get("html")).map(value_to_str).unwrap_or_default());
+                    if mode == "htmlToMarkdown" {
+                        m.insert(dest.to_string(), json!(html_to_markdown(&raw)));
+                    } else {
+                        let rendered = markdown_to_html(&raw);
+                        m.insert(dest.to_string(), json!(rendered.clone()));
+                        if dest != "html" {
+                            m.insert("html".into(), json!(rendered));
+                        }
+                    }
+                    out.push(Value::Object(m));
+                }
+                "compression" => {
+                    let op = params.get("operation").and_then(|v| v.as_str()).unwrap_or("compress");
+                    let bin_prop = params.get("binaryPropertyName").and_then(|v| v.as_str()).unwrap_or("data");
+                    if op == "decompress" {
+                        let b64 = it.pointer(&format!("/binary/{bin_prop}/data"))
+                            .or_else(|| it.get("compressedBase64"))
+                            .or_else(|| it.get("binaryBase64"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let raw_bytes = B64.decode(b64.as_bytes()).unwrap_or_default();
+                        if let Some(entries) = extract_stored_zip(&raw_bytes) {
+                            let files: Vec<Value> = entries.iter().map(|(fname, bytes)| {
+                                json!({
+                                    "fileName": fname,
+                                    "size": bytes.len(),
+                                    "text": String::from_utf8_lossy(bytes).to_string(),
+                                    "binaryBase64": B64.encode(bytes)
+                                })
+                            }).collect();
+                            if let Some((first_name, first_bytes)) = entries.first() {
+                                let fb64 = B64.encode(first_bytes);
+                                m.insert("fileName".into(), json!(first_name));
+                                m.insert("text".into(), json!(String::from_utf8_lossy(first_bytes).to_string()));
+                                m.insert("binaryBase64".into(), json!(fb64.clone()));
+                                m.insert("binary".into(), json!({
+                                    bin_prop: { "data": fb64, "fileName": first_name, "mimeType": "application/octet-stream" }
+                                }));
+                            }
+                            m.insert("files".into(), json!(files));
+                        }
+                    } else {
+                        let fname = params.get("fileName").and_then(|v| v.as_str()).unwrap_or("data.json");
+                        let raw_bytes = it.pointer(&format!("/binary/{bin_prop}/data"))
+                            .or_else(|| it.get("binaryBase64"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| B64.decode(s.as_bytes()).ok())
+                            .unwrap_or_else(|| it.to_string().into_bytes());
+                        let zip_bytes = build_stored_zip(fname, &raw_bytes);
+                        let zb64 = B64.encode(&zip_bytes);
+                        m.insert("compressedBase64".into(), json!(zb64.clone()));
+                        m.insert("mimeType".into(), json!("application/zip"));
+                        m.insert("fileName".into(), json!("archive.zip"));
+                        m.insert("fileSize".into(), json!(zip_bytes.len()));
+                        m.insert("binary".into(), json!({ bin_prop: { "data": zb64, "mimeType": "application/zip", "fileName": "archive.zip" } }));
+                    }
+                    out.push(Value::Object(m));
+                }
+                "extractFromFile" => {
+                    let op = params.get("operation").and_then(|v| v.as_str()).unwrap_or("csv");
+                    let bin_prop = params.get("binaryPropertyName").and_then(|v| v.as_str()).unwrap_or("data");
+                    let decoded_text = it.pointer(&format!("/binary/{bin_prop}/data"))
+                        .or_else(|| it.get("binaryBase64"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| B64.decode(s.as_bytes()).ok())
+                        .map(|b| String::from_utf8_lossy(&b).to_string())
+                        .unwrap_or_else(|| m.get("data").or_else(|| m.get("text")).map(value_to_str).unwrap_or_default());
+                    match op {
+                        "csv" | "tsv" => {
+                            let delim = if op == "tsv" { '\t' } else { ',' };
+                            let header_row = params.pointer("/options/headerRow").and_then(|v| v.as_bool()).unwrap_or(true);
+                            let rows = parse_csv_records(&decoded_text, delim, header_row);
+                            if rows.is_empty() {
+                                out.push(Value::Object(m));
+                            } else {
+                                out.extend(rows);
+                            }
+                        }
+                        "fromJson" => {
+                            match serde_json::from_str::<Value>(&decoded_text) {
+                                Ok(Value::Array(arr)) => out.extend(arr),
+                                Ok(v) => out.push(v),
+                                Err(_) => {
+                                    m.insert("data".into(), json!(decoded_text));
+                                    out.push(Value::Object(m));
+                                }
+                            }
+                        }
+                        _ => {
+                            let dest = params.get("destinationKey").and_then(|v| v.as_str()).unwrap_or("data");
+                            m.insert(dest.to_string(), json!(decoded_text));
+                            out.push(Value::Object(m));
+                        }
+                    }
+                }
+                _ => out.push(Value::Object(m)),
+            }
+        }
+        return Ok(NodeOutcome { branches: vec![out], pinned: false, meta: json!({"nodeType": short}) });
     }
 
     // 13. HTTP Request (mit Credentials, SSRF-Schutz & Draft-Schutz)
@@ -2012,13 +2688,13 @@ async fn execute_node_inner(
 
     // 14. Twenty CRM Integration
     if short == "twentyCrm" {
-        let out = execute_twenty_node(db, &params, items);
+        let out = execute_twenty_node(db, node_name, &params, items, node_outputs, vars, exec_meta)?;
         return Ok(NodeOutcome { branches: vec![out], pinned: false, meta: json!({"crm": true}) });
     }
 
-    // 15. AI & LangChain Nodes (Ollama lokal / OpenAI)
+    // 15. AI & LangChain Nodes (Ollama lokal + Tool-Calling Loop + Memory)
     if tp.contains("langchain.") || short == "openai" || short == "ollama" {
-        let out = execute_ai_node(node, &params, items, node_outputs, vars, exec_meta).await;
+        let out = execute_ai_node(db, node, &params, items, node_outputs, vars, exec_meta, ai_subnodes, depth).await;
         return Ok(NodeOutcome { branches: vec![out], pinned: false, meta: json!({"ai": true}) });
     }
 
@@ -2177,6 +2853,16 @@ async fn execute_http_request_node(
     let mut out = Vec::with_capacity(items.len());
     let cred_id = params.pointer("/credentials/0/id").and_then(|v| v.as_str());
     let cred_secret = resolve_credential_secret(db, cred_id, None);
+    let timeout_ms = params
+        .pointer("/options/timeout")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15_000)
+        .clamp(250, 30_000);
+    let full_response = params
+        .pointer("/options/response/response/fullResponse")
+        .and_then(|v| v.as_bool())
+        .or_else(|| params.pointer("/options/fullResponse").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
 
     for (idx, it) in items.iter().enumerate() {
         let mut local = node_outputs.clone();
@@ -2224,7 +2910,9 @@ async fn execute_http_request_node(
         }
 
         let method = Method::from_bytes(method_str.as_bytes()).unwrap_or(Method::GET);
-        let mut req = http_client().request(method.clone(), &url);
+        let mut req = http_client()
+            .request(method.clone(), &url)
+            .timeout(Duration::from_millis(timeout_ms));
 
         if let Some(secret) = &cred_secret {
             if let (Some(hn), Some(hv)) = (secret.get("name").and_then(|v| v.as_str()), secret.get("value").and_then(|v| v.as_str())) {
@@ -2236,21 +2924,100 @@ async fn execute_http_request_node(
             }
         }
 
+        if params.get("sendQuery").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(qarr) = params.pointer("/queryParameters/parameters").and_then(|v| v.as_array()) {
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                for p in qarr {
+                    let k = value_to_str(&resolve_n8n_value(p.get("name").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                    let v = value_to_str(&resolve_n8n_value(p.get("value").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                    if !k.trim().is_empty() {
+                        pairs.push((k, v));
+                    }
+                }
+                if !pairs.is_empty() {
+                    req = req.query(&pairs);
+                }
+            }
+        }
+
+        if params.get("sendHeaders").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(harr) = params.pointer("/headerParameters/parameters").and_then(|v| v.as_array()) {
+                for h in harr {
+                    let k = value_to_str(&resolve_n8n_value(h.get("name").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                    let v = value_to_str(&resolve_n8n_value(h.get("value").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                    if !k.trim().is_empty() {
+                        req = req.header(k.trim(), v);
+                    }
+                }
+            }
+        }
+
         if params.get("sendBody").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let body_raw = params.get("jsonBody").cloned().unwrap_or_else(|| json!("{}"));
-            let body_eval = resolve_n8n_value(&body_raw, &local, node_name, idx, vars, exec_meta);
-            let body_json = rewrite_runtime_value(match body_eval {
-                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
-                other => other,
-            });
-            req = req.json(&body_json);
+            let specify = params.get("specifyBody").and_then(|v| v.as_str()).unwrap_or("json");
+            let ctype = params.get("contentType").and_then(|v| v.as_str()).unwrap_or("json");
+            match (specify, ctype) {
+                ("keypair", "form-urlencoded") => {
+                    let mut form = Vec::new();
+                    if let Some(barr) = params.pointer("/bodyParameters/parameters").and_then(|v| v.as_array()) {
+                        for b in barr {
+                            let k = value_to_str(&resolve_n8n_value(b.get("name").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                            let v = value_to_str(&resolve_n8n_value(b.get("value").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                            if !k.trim().is_empty() {
+                                form.push((k, v));
+                            }
+                        }
+                    }
+                    req = req.form(&form);
+                }
+                ("keypair", _) => {
+                    let mut obj = Map::new();
+                    if let Some(barr) = params.pointer("/bodyParameters/parameters").and_then(|v| v.as_array()) {
+                        for b in barr {
+                            let k = value_to_str(&resolve_n8n_value(b.get("name").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta));
+                            let v = resolve_n8n_value(b.get("value").unwrap_or(&Value::Null), &local, node_name, idx, vars, exec_meta);
+                            if !k.trim().is_empty() {
+                                obj.insert(k, v);
+                            }
+                        }
+                    }
+                    req = req.json(&Value::Object(obj));
+                }
+                ("string", _) => {
+                    let raw = params.get("body").cloned().unwrap_or(Value::String(String::new()));
+                    let s = value_to_str(&resolve_n8n_value(&raw, &local, node_name, idx, vars, exec_meta));
+                    req = req.body(s);
+                }
+                _ => {
+                    let body_raw = params.get("jsonBody").cloned().unwrap_or_else(|| json!("{}"));
+                    let body_eval = resolve_n8n_value(&body_raw, &local, node_name, idx, vars, exec_meta);
+                    let body_json = rewrite_runtime_value(match body_eval {
+                        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
+                        other => other,
+                    });
+                    req = req.json(&body_json);
+                }
+            }
         }
 
         let resp = req.send().await?;
         let status_code = resp.status().as_u16();
+        let mut resp_headers = Map::new();
+        for (hk, hv) in resp.headers() {
+            if let Ok(s) = hv.to_str() {
+                resp_headers.insert(hk.as_str().to_string(), json!(s));
+            }
+        }
         let text = resp.text().await.unwrap_or_default();
         let parsed_body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "data": text, "statusCode": status_code }));
-        out.push(parsed_body);
+        if full_response {
+            out.push(json!({
+                "statusCode": status_code,
+                "headers": resp_headers,
+                "body": parsed_body
+            }));
+        } else {
+            out.push(parsed_body);
+        }
     }
     Ok(out)
 }
@@ -2271,21 +3038,154 @@ fn is_blocked_host(host: &str) -> bool {
     false
 }
 
-fn execute_twenty_node(db: &Database, params: &Value, items: &[Value]) -> Vec<Value> {
-    let resource = params.get("resource").and_then(|v| v.as_str()).unwrap_or("company");
-    let ws_filter = params
+fn execute_twenty_node(
+    db: &Database,
+    node_name: &str,
+    params: &Value,
+    items: &[Value],
+    node_outputs: &HashMap<String, Vec<Value>>,
+    vars: &Value,
+    exec_meta: &Value,
+) -> anyhow::Result<Vec<Value>> {
+    let mut local = node_outputs.clone();
+    local.insert(node_name.to_string(), items.to_vec());
+    let r_params = resolve_n8n_value(params, &local, node_name, 0, vars, exec_meta);
+    let resource = r_params.get("resource").and_then(|v| v.as_str()).unwrap_or("company");
+    let operation = r_params.get("operation").and_then(|v| v.as_str()).unwrap_or("getAll");
+    let ws_val = r_params
         .get("workspace")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let ws_default = ws_val.unwrap_or("conrad-ki");
+    let record_id = r_params
+        .get("recordId")
+        .or_else(|| r_params.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| items.first().and_then(|it| it.get("id").and_then(|v| v.as_str()).map(String::from)));
     let conn = db.lock_conn();
+
+    if operation == "create" {
+        let mut created = Vec::new();
+        for (idx, it) in items.iter().enumerate() {
+            let p_item = resolve_n8n_value(params, &local, node_name, idx, vars, exec_meta);
+            let mut merged = it.as_object().cloned().unwrap_or_default();
+            if let Some(pm) = p_item.as_object() {
+                for (k, v) in pm {
+                    if !matches!(k.as_str(), "resource" | "operation" | "workspace") && !v.is_null() {
+                        if let Some(s) = v.as_str() {
+                            if s.is_empty() && merged.contains_key(k) {
+                                continue;
+                            }
+                        }
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let payload = Value::Object(merged);
+            let ws_i = p_item.get("workspace").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(ws_default);
+            let row = match resource {
+                "person" | "people" => crate::twenty::create_person_internal(&conn, ws_i, &payload)?,
+                "opportunity" | "opportunities" => crate::twenty::create_opportunity_internal(&conn, ws_i, &payload)?,
+                "task" | "tasks" => crate::twenty::create_task_internal(&conn, ws_i, &payload)?,
+                "note" | "notes" => crate::twenty::create_note_internal(&conn, ws_i, &payload)?,
+                _ => crate::twenty::create_company_internal(&conn, ws_i, &payload)?,
+            };
+            created.push(row);
+        }
+        return Ok(created);
+    }
+
+    if operation == "delete" {
+        let id = record_id.ok_or_else(|| anyhow::anyhow!("Twenty CRM delete: recordId fehlt"))?;
+        let table = match resource {
+            "person" | "people" => "twenty_people",
+            "opportunity" | "opportunities" => "twenty_opportunities",
+            "task" | "tasks" => "twenty_tasks",
+            "note" | "notes" => "twenty_notes",
+            _ => "twenty_companies",
+        };
+        let n = conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [&id]).unwrap_or(0);
+        return Ok(vec![json!({"deleted": n > 0, "id": id, "resource": resource})]);
+    }
+
+    if operation == "update" {
+        let id = record_id.ok_or_else(|| anyhow::anyhow!("Twenty CRM update: recordId fehlt"))?;
+        let now = Utc::now().to_rfc3339();
+        match resource {
+            "person" | "people" => {
+                if let Some(v) = r_params.get("firstName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_people SET first_name = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("lastName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_people SET last_name = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("email").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_people SET email = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("jobTitle").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_people SET job_title = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+            }
+            "opportunity" | "opportunities" => {
+                if let Some(v) = r_params.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_opportunities SET name = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("stage").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_opportunities SET stage = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("amountMicros").and_then(|v| v.as_i64()) {
+                    let _ = conn.execute("UPDATE twenty_opportunities SET amount_micros = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+            }
+            "task" | "tasks" => {
+                if let Some(v) = r_params.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_tasks SET title = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_tasks SET status = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+            }
+            "note" | "notes" => {
+                if let Some(v) = r_params.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_notes SET title = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("bodyMarkdown").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_notes SET body_markdown = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+            }
+            _ => {
+                if let Some(v) = r_params.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_companies SET name = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("city").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_companies SET city = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+                if let Some(v) = r_params.get("domainUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = conn.execute("UPDATE twenty_companies SET domain_url = ?1, domain_label = ?1, updated_at = ?2 WHERE id = ?3", params![v, now, id]);
+                }
+            }
+        }
+        return Ok(vec![json!({"updated": true, "id": id, "resource": resource, "updatedAt": now})]);
+    }
+
+    let id_filter = if operation == "get" { record_id.as_deref() } else { None };
+    let search_q = r_params
+        .get("search")
+        .or_else(|| r_params.get("filter"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let mut rows_out = Vec::new();
 
     match resource {
         "person" | "people" => {
-            let sql = "SELECT id, workspace, first_name, last_name, email, phone, job_title, city, COALESCE(company_id, '') FROM twenty_people WHERE (?1 IS NULL OR workspace = ?1) ORDER BY updated_at DESC LIMIT 50";
+            let sql = "SELECT id, workspace, first_name, last_name, email, phone, job_title, city, COALESCE(company_id, '') FROM twenty_people WHERE (?1 IS NULL OR workspace = ?1) AND (?2 IS NULL OR id = ?2) ORDER BY updated_at DESC LIMIT 50";
             if let Ok(mut st) = conn.prepare(sql) {
-                if let Ok(mut rows) = st.query(params![ws_filter]) {
+                if let Ok(mut rows) = st.query(params![ws_val, id_filter]) {
                     while let Ok(Some(r)) = rows.next() {
                         let first: String = r.get(2).unwrap_or_default();
                         let last: String = r.get(3).unwrap_or_default();
@@ -2308,9 +3208,9 @@ fn execute_twenty_node(db: &Database, params: &Value, items: &[Value]) -> Vec<Va
             }
         }
         "opportunity" | "opportunities" => {
-            let sql = "SELECT id, workspace, name, stage, amount_micros, COALESCE(close_date, ''), COALESCE(company_id, '') FROM twenty_opportunities WHERE (?1 IS NULL OR workspace = ?1) ORDER BY updated_at DESC LIMIT 50";
+            let sql = "SELECT id, workspace, name, stage, amount_micros, COALESCE(close_date, ''), COALESCE(company_id, '') FROM twenty_opportunities WHERE (?1 IS NULL OR workspace = ?1) AND (?2 IS NULL OR id = ?2) ORDER BY updated_at DESC LIMIT 50";
             if let Ok(mut st) = conn.prepare(sql) {
-                if let Ok(mut rows) = st.query(params![ws_filter]) {
+                if let Ok(mut rows) = st.query(params![ws_val, id_filter]) {
                     while let Ok(Some(r)) = rows.next() {
                         rows_out.push(json!({
                             "id": r.get::<_, String>(0).unwrap_or_default(),
@@ -2327,9 +3227,9 @@ fn execute_twenty_node(db: &Database, params: &Value, items: &[Value]) -> Vec<Va
             }
         }
         "task" | "tasks" => {
-            let sql = "SELECT id, workspace, title, status, COALESCE(due_at, ''), COALESCE(company_id, '') FROM twenty_tasks WHERE (?1 IS NULL OR workspace = ?1) ORDER BY updated_at DESC LIMIT 50";
+            let sql = "SELECT id, workspace, title, status, COALESCE(due_at, ''), COALESCE(company_id, '') FROM twenty_tasks WHERE (?1 IS NULL OR workspace = ?1) AND (?2 IS NULL OR id = ?2) ORDER BY updated_at DESC LIMIT 50";
             if let Ok(mut st) = conn.prepare(sql) {
-                if let Ok(mut rows) = st.query(params![ws_filter]) {
+                if let Ok(mut rows) = st.query(params![ws_val, id_filter]) {
                     while let Ok(Some(r)) = rows.next() {
                         rows_out.push(json!({
                             "id": r.get::<_, String>(0).unwrap_or_default(),
@@ -2345,9 +3245,9 @@ fn execute_twenty_node(db: &Database, params: &Value, items: &[Value]) -> Vec<Va
             }
         }
         "note" | "notes" => {
-            let sql = "SELECT id, workspace, title, body_markdown, COALESCE(company_id, '') FROM twenty_notes WHERE (?1 IS NULL OR workspace = ?1) ORDER BY updated_at DESC LIMIT 50";
+            let sql = "SELECT id, workspace, title, body_markdown, COALESCE(company_id, '') FROM twenty_notes WHERE (?1 IS NULL OR workspace = ?1) AND (?2 IS NULL OR id = ?2) ORDER BY updated_at DESC LIMIT 50";
             if let Ok(mut st) = conn.prepare(sql) {
-                if let Ok(mut rows) = st.query(params![ws_filter]) {
+                if let Ok(mut rows) = st.query(params![ws_val, id_filter]) {
                     while let Ok(Some(r)) = rows.next() {
                         rows_out.push(json!({
                             "id": r.get::<_, String>(0).unwrap_or_default(),
@@ -2362,9 +3262,9 @@ fn execute_twenty_node(db: &Database, params: &Value, items: &[Value]) -> Vec<Va
             }
         }
         _ => {
-            let sql = "SELECT id, workspace, name, domain_url, city, COALESCE(employees, 0), arr_micros, icp FROM twenty_companies WHERE (?1 IS NULL OR workspace = ?1) ORDER BY updated_at DESC LIMIT 50";
+            let sql = "SELECT id, workspace, name, domain_url, city, COALESCE(employees, 0), arr_micros, icp FROM twenty_companies WHERE (?1 IS NULL OR workspace = ?1) AND (?2 IS NULL OR id = ?2) ORDER BY updated_at DESC LIMIT 50";
             if let Ok(mut st) = conn.prepare(sql) {
-                if let Ok(mut rows) = st.query(params![ws_filter]) {
+                if let Ok(mut rows) = st.query(params![ws_val, id_filter]) {
                     while let Ok(Some(r)) = rows.next() {
                         let domain: String = r.get(3).unwrap_or_default();
                         rows_out.push(json!({
@@ -2384,31 +3284,194 @@ fn execute_twenty_node(db: &Database, params: &Value, items: &[Value]) -> Vec<Va
             }
         }
     }
-    if rows_out.is_empty() {
-        return items.to_vec();
+    if let Some(q) = search_q {
+        rows_out.retain(|r| r.to_string().to_ascii_lowercase().contains(&q));
     }
-    rows_out
+    if rows_out.is_empty() && operation != "get" {
+        return Ok(items.to_vec());
+    }
+    Ok(rows_out)
+}
+
+static AI_MEMORY_STORE: OnceLock<std::sync::Mutex<HashMap<String, Vec<Value>>>> = OnceLock::new();
+
+fn ai_memory_map() -> &'static std::sync::Mutex<HashMap<String, Vec<Value>>> {
+    AI_MEMORY_STORE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn sanitize_tool_name(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if s.is_empty() {
+        s = "tool_node".to_string();
+    }
+    s
+}
+
+async fn run_connected_ai_tool(
+    db: &Database,
+    tool_node: &Value,
+    args: &Value,
+    local_outputs: &HashMap<String, Vec<Value>>,
+    vars: &Value,
+    exec_meta: &Value,
+    depth: u8,
+) -> Value {
+    let t_name = tool_node["name"].as_str().unwrap_or("Tool");
+    let raw_type = tool_node["type"].as_str().unwrap_or("");
+    let tp = raw_type.trim_end_matches("Tool");
+    let short = tp.split('.').last().unwrap_or(tp);
+    let params = tool_node.get("parameters").cloned().unwrap_or_else(|| json!({}));
+
+    match short {
+        "toolCalculator" => {
+            let expr = args
+                .get("expression")
+                .or_else(|| args.get("input"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("0");
+            let eval = eval_n8n_expression(&format!("={{{{ {expr} }}}}"), local_outputs, t_name, 0, vars, exec_meta);
+            json!({"result": eval})
+        }
+        "twentyCrm" => {
+            let mut merged_params = params.as_object().cloned().unwrap_or_default();
+            if let Some(am) = args.as_object() {
+                for (k, v) in am {
+                    if !v.is_null() {
+                        merged_params.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let pval = Value::Object(merged_params);
+            match execute_twenty_node(db, t_name, &pval, &[args.clone()], local_outputs, vars, exec_meta) {
+                Ok(rows) => json!({"ok": true, "rows": rows}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "toolHttpRequest" | "httpRequest" => {
+            let mut merged_params = params.as_object().cloned().unwrap_or_default();
+            if let Some(url) = args.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                merged_params.insert("url".into(), json!(url));
+            }
+            match execute_http_request_node(db, t_name, &Value::Object(merged_params), &[args.clone()], local_outputs, vars, exec_meta).await {
+                Ok(res) => json!({"ok": true, "response": res}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "toolCode" | "code" => {
+            let code = params.get("jsCode").and_then(|v| v.as_str()).unwrap_or("return [{ json: $input.first()?.json || {} }];");
+            match eval_js_code_node(code, "runOnceForAllItems", &[args.clone()], local_outputs, t_name, vars, exec_meta) {
+                Ok(res) => json!({"ok": true, "result": res}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "toolWorkflow" | "executeWorkflow" => {
+            let sub_id = params.get("workflowId").and_then(|v| v.as_str().or_else(|| v.get("value").and_then(|x| x.as_str()))).unwrap_or("");
+            if sub_id.is_empty() {
+                return json!({"ok": false, "error": "workflowId fehlt"});
+            }
+            match execute_workflow_with_depth(db, sub_id, args.clone(), None, depth + 1, None, None).await {
+                Ok(res) => json!({"ok": true, "finalItems": res["finalItems"]}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "mcpClient" | "mcpClientTool" => {
+            let tool_fn = args.get("tool").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("Twenty_Search_Companies");
+            let ws = params.get("workspace").and_then(|v| v.as_str()).unwrap_or("conrad-ki");
+            let tc = crate::twenty::ParsedToolCall {
+                name: tool_fn.to_string(),
+                arguments: args.clone(),
+            };
+            crate::twenty::execute_single_crm_tool(db, ws, &tc).await
+        }
+        _ => json!({"ok": true, "tool": t_name, "echo": args}),
+    }
 }
 
 async fn execute_ai_node(
+    db: &Database,
     node: &Value,
     params: &Value,
     items: &[Value],
     node_outputs: &HashMap<String, Vec<Value>>,
     vars: &Value,
     exec_meta: &Value,
+    ai_subnodes: &[(String, Value)],
+    depth: u8,
 ) -> Vec<Value> {
     let node_name = node["name"].as_str().unwrap_or("AI Agent");
+    let default_mdl = crate::twenty::default_twenty_model();
     let raw_model = params
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("conrad-n8n-agent:0.6b");
-    let model_owned = rewrite_runtime_model(raw_model);
-    let model = model_owned.as_str();
-    let sys_msg = params
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_mdl.as_str());
+    let mut active_model = rewrite_runtime_model(raw_model);
+
+    let mut sys_msg = params
         .get("systemMessage")
         .and_then(|v| v.as_str())
-        .unwrap_or("Du bist ein praeziser deutscher KI-Assistent fuer Conrad KI.");
+        .unwrap_or("Du bist die Conrad KI Engine. Antworte präzise auf Deutsch. Nutze bei CRM- oder Datenfragen verfügbare Werkzeuge.")
+        .to_string();
+    let mut has_memory = false;
+    let mut memory_win = 8usize;
+    let mut tool_defs: Vec<Value> = Vec::new();
+    let mut tool_lookup: HashMap<String, Value> = HashMap::new();
+
+    for (ctype, subnode) in ai_subnodes {
+        match ctype.as_str() {
+            "ai_languageModel" => {
+                if let Some(sm) = subnode.pointer("/parameters/systemMessage").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    sys_msg = sm.to_string();
+                }
+            }
+            "ai_memory" => {
+                has_memory = true;
+                memory_win = subnode.pointer("/parameters/contextWindowLength").and_then(|v| v.as_u64()).unwrap_or(8).clamp(2, 20) as usize;
+            }
+            "ai_tool" => {
+                let sname = subnode["name"].as_str().unwrap_or("Tool");
+                let stype = subnode["type"].as_str().unwrap_or("");
+                let fn_name = sanitize_tool_name(sname);
+                if stype.contains("mcpClient") {
+                    if let Some(arr) = crate::twenty::twenty_n8n_tool_definitions().as_array() {
+                        for d in arr {
+                            if let Some(mname) = d.pointer("/function/name").and_then(|v| v.as_str()) {
+                                tool_defs.push(d.clone());
+                                let mut mtool = subnode.clone();
+                                if let Some(obj) = mtool.as_object_mut() {
+                                    obj.insert("_mcpFn".into(), json!(mname));
+                                }
+                                tool_lookup.insert(mname.to_string(), mtool);
+                            }
+                        }
+                    }
+                } else {
+                    let desc = subnode.pointer("/parameters/description").and_then(|v| v.as_str()).unwrap_or(sname);
+                    tool_defs.push(json!({
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "description": desc,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "input": { "type": "string", "description": "Eingabewert oder Suchbegriff" },
+                                    "expression": { "type": "string", "description": "Optionaler Ausdruck/Filter" },
+                                    "query": { "type": "string", "description": "Suchanfrage" }
+                                }
+                            }
+                        }
+                    }));
+                    tool_lookup.insert(fn_name, subnode.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
     let prompt_tmpl = params
         .get("text")
         .or_else(|| params.get("prompt"))
@@ -2421,30 +3484,717 @@ async fn execute_ai_node(
         local.insert(node_name.to_string(), items.to_vec());
         let prompt_val = eval_n8n_expression(prompt_tmpl, &local, node_name, idx, vars, exec_meta);
         let prompt = value_to_str(&prompt_val);
+        let session_id = it
+            .get("sessionId")
+            .or_else(|| params.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_string();
+
+        let mut messages = vec![json!({ "role": "system", "content": sys_msg })];
+        if has_memory {
+            let mem_key = format!("{}:{}", exec_meta["workflowId"].as_str().unwrap_or("wf"), session_id);
+            if let Ok(guard) = ai_memory_map().lock() {
+                if let Some(hist) = guard.get(&mem_key) {
+                    let start = hist.len().saturating_sub(memory_win * 2);
+                    messages.extend(hist[start..].iter().cloned());
+                }
+            }
+        }
+        messages.push(json!({ "role": "user", "content": prompt }));
 
         let url = format!("{}/api/chat", ollama_base_url().trim_end_matches('/'));
-        let body = json!({
-            "model": model,
-            "stream": false,
-            "messages": [
-                { "role": "system", "content": sys_msg },
-                { "role": "user", "content": prompt }
-            ]
-        });
-        let reply = match http_client().post(&url).json(&body).timeout(Duration::from_secs(12)).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let j = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
-                let raw = j.pointer("/message/content").and_then(|v| v.as_str()).unwrap_or("");
-                strip_think_tags(raw)
+        let mut executed_tools: Vec<Value> = Vec::new();
+        let mut final_reply = String::new();
+
+        for _round in 0..4 {
+            let mut body = json!({
+                "model": active_model,
+                "stream": false,
+                "think": false,
+                "options": { "temperature": 0.1, "num_ctx": 4096, "num_predict": 384 },
+                "messages": messages
+            });
+            if !tool_defs.is_empty() {
+                body["tools"] = Value::Array(tool_defs.clone());
             }
-            _ => format!("[Lokaler AI-Fallback ({})]: Anfrage '{}' verarbeitet.", model, prompt.chars().take(120).collect::<String>()),
-        };
+            let mut resp_res = http_client().post(&url).json(&body).timeout(Duration::from_secs(30)).send().await;
+            if matches!(&resp_res, Ok(r) if !r.status().is_success()) && active_model == "conrad-n8n-agent:0.6b" {
+                active_model = "conrad-n8n-agent:1.7b".to_string();
+                body["model"] = json!(active_model);
+                resp_res = http_client().post(&url).json(&body).timeout(Duration::from_secs(30)).send().await;
+            }
+            match resp_res {
+                Ok(resp) if resp.status().is_success() => {
+                    let j = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                    let calls = if !tool_defs.is_empty() {
+                        crate::twenty::extract_tool_calls_from_ollama(&j)
+                    } else {
+                        Vec::new()
+                    };
+                    if calls.is_empty() {
+                        let raw = j.pointer("/message/content").and_then(|v| v.as_str()).unwrap_or("");
+                        final_reply = strip_think_tags(raw);
+                        break;
+                    }
+                    messages.push(j.get("message").cloned().unwrap_or_else(|| json!({"role": "assistant", "content": ""})));
+                    let mut all_crm_tools = !calls.is_empty();
+                    for tc in calls {
+                        let sub_opt = tool_lookup.get(&tc.name);
+                        let is_crm = tc.name.starts_with("Twenty_")
+                            || tc.name.starts_with("N8N_")
+                            || tc.name.starts_with("Gmail_")
+                            || sub_opt.and_then(|s| s.get("_mcpFn")).is_some();
+                        if !is_crm {
+                            all_crm_tools = false;
+                        }
+                        let res = if let Some(sub) = sub_opt {
+                            let mut args = tc.arguments.clone();
+                            if let Some(mcp_fn) = sub.get("_mcpFn").and_then(|v| v.as_str()) {
+                                if let Some(m) = args.as_object_mut() {
+                                    m.insert("tool".into(), json!(mcp_fn));
+                                }
+                            }
+                            run_connected_ai_tool(db, sub, &args, &local, vars, exec_meta, depth).await
+                        } else {
+                            crate::twenty::execute_single_crm_tool(db, "conrad-ki", &tc).await
+                        };
+                        executed_tools.push(json!({ "tool": tc.name, "arguments": tc.arguments, "result": res }));
+                        let mut compact_str = res.to_string();
+                        if compact_str.len() > 1400 {
+                            if let Some(arr) = res.get("items").and_then(|v| v.as_array()) {
+                                let preview: Vec<Value> = arr.iter().take(5).cloned().collect();
+                                compact_str = json!({
+                                    "ok": res.get("ok"),
+                                    "totalCount": res.get("totalCount").cloned().unwrap_or_else(|| json!(arr.len())),
+                                    "itemsPreview": preview
+                                })
+                                .to_string();
+                            }
+                            if compact_str.len() > 1600 {
+                                compact_str = compact_str.chars().take(1600).collect();
+                            }
+                        }
+                        messages.push(json!({ "role": "tool", "name": tc.name, "content": compact_str }));
+                    }
+                    if all_crm_tools {
+                        break;
+                    }
+                }
+                _ => {
+                    if executed_tools.is_empty() {
+                        final_reply = format!("[Lokaler AI-Fallback ({})]: Anfrage '{}' verarbeitet.", active_model, prompt.chars().take(120).collect::<String>());
+                    }
+                    break;
+                }
+            }
+        }
+
+        if final_reply.is_empty() && !executed_tools.is_empty() {
+            let calls_parsed: Vec<crate::twenty::ParsedToolCall> = executed_tools
+                .iter()
+                .map(|et| crate::twenty::ParsedToolCall {
+                    name: et.get("tool").and_then(|v| v.as_str()).unwrap_or("tool").to_string(),
+                    arguments: et.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                })
+                .collect();
+            let results_vec: Vec<Value> = executed_tools
+                .iter()
+                .map(|et| et.get("result").cloned().unwrap_or_else(|| json!({})))
+                .collect();
+            final_reply = crate::twenty::format_crm_tool_summary(&calls_parsed, &results_vec);
+        }
+
+        if has_memory && !final_reply.is_empty() {
+            let mem_key = format!("{}:{}", exec_meta["workflowId"].as_str().unwrap_or("wf"), session_id);
+            if let Ok(mut guard) = ai_memory_map().lock() {
+                let hist = guard.entry(mem_key).or_default();
+                hist.push(json!({ "role": "user", "content": prompt }));
+                hist.push(json!({ "role": "assistant", "content": final_reply }));
+                if hist.len() > 40 {
+                    let excess = hist.len() - 40;
+                    hist.drain(0..excess);
+                }
+            }
+        }
+
         let mut m = it.as_object().cloned().unwrap_or_default();
-        m.insert("output".into(), json!(reply));
-        m.insert("model".into(), json!(model));
+        m.insert("output".into(), json!(final_reply));
+        m.insert("model".into(), json!("Conrad KI Engine"));
+        if !executed_tools.is_empty() {
+            m.insert("toolCalls".into(), json!(executed_tools));
+        }
         out.push(Value::Object(m));
     }
     out
+}
+
+// =========================================================================
+// Reine Rust-Hilfsfunktionen fuer HTML, XML, Markdown, CSV, RSS, ZIP, CLI
+// =========================================================================
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn read_html_attr(open_tag: &str, attr: &str) -> Option<String> {
+    let low = open_tag.to_ascii_lowercase();
+    let needle = format!("{}=", attr.to_ascii_lowercase());
+    let pos = low.find(&needle)?;
+    let rest = open_tag[pos + needle.len()..].trim_start();
+    if let Some(q) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let after = &rest[1..];
+        let end = after.find(q)?;
+        Some(after[..end].to_string())
+    } else {
+        let end = rest.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+fn extract_css_selector(html: &str, selector: &str, return_value: &str, attr_name: &str) -> Vec<String> {
+    let sel = selector.trim();
+    let (tag_req, id_req, class_req) = if let Some((t, c)) = sel.split_once('.') {
+        (t.to_ascii_lowercase(), String::new(), c.to_ascii_lowercase())
+    } else if let Some((t, id)) = sel.split_once('#') {
+        (t.to_ascii_lowercase(), id.to_ascii_lowercase(), String::new())
+    } else {
+        (sel.to_ascii_lowercase(), String::new(), String::new())
+    };
+
+    let low = html.to_ascii_lowercase();
+    let mut results = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = low[i..].find('<') {
+        let start = i + rel;
+        let Some(gt_rel) = low[start..].find('>') else { break };
+        let gt = start + gt_rel;
+        let tag_slice = &html[start + 1..gt];
+        let tag_low = &low[start + 1..gt];
+        if tag_low.starts_with('/') || tag_low.starts_with('!') || tag_low.starts_with('?') {
+            i = gt + 1;
+            continue;
+        }
+        let tag_name = tag_low.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        let tag_ok = tag_req.is_empty() || tag_name == tag_req;
+        let id_ok = id_req.is_empty() || read_html_attr(tag_slice, "id").map(|x| x.to_ascii_lowercase() == id_req).unwrap_or(false);
+        let class_ok = class_req.is_empty()
+            || read_html_attr(tag_slice, "class")
+                .map(|x| x.split_whitespace().any(|c| c.eq_ignore_ascii_case(&class_req)))
+                .unwrap_or(false);
+
+        if tag_ok && id_ok && class_ok {
+            if return_value == "attribute" {
+                if let Some(av) = read_html_attr(tag_slice, attr_name) {
+                    results.push(av);
+                }
+                i = gt + 1;
+                continue;
+            }
+            let close_pat = format!("</{tag_name}");
+            let mut depth = 1usize;
+            let mut cur = gt + 1;
+            let mut inner_end = html.len();
+            while cur < low.len() && depth > 0 {
+                let next_open = low[cur..].find(&format!("<{tag_name}"));
+                let next_close = low[cur..].find(&close_pat);
+                match (next_open, next_close) {
+                    (_, None) => break,
+                    (Some(o), Some(c)) if o < c => {
+                        let ch_after = low.as_bytes().get(cur + o + 1 + tag_name.len()).copied().unwrap_or(b' ');
+                        if ch_after.is_ascii_whitespace() || ch_after == b'>' {
+                            depth += 1;
+                        }
+                        cur += o + 1 + tag_name.len();
+                    }
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            inner_end = cur + c;
+                            break;
+                        }
+                        cur += c + close_pat.len();
+                    }
+                }
+            }
+            let inner = &html[gt + 1..inner_end.min(html.len())];
+            results.push(if return_value == "html" {
+                inner.trim().to_string()
+            } else {
+                strip_html_tags(inner)
+            });
+            i = (inner_end + close_pat.len()).min(html.len());
+        } else {
+            i = gt + 1;
+        }
+    }
+    results
+}
+
+fn items_to_html_table(items: &[Value]) -> String {
+    let mut cols: Vec<String> = Vec::new();
+    for it in items {
+        if let Some(m) = it.as_object() {
+            for k in m.keys() {
+                if !cols.contains(k) {
+                    cols.push(k.clone());
+                }
+            }
+        }
+    }
+    let esc_h = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut html = String::from("<table><thead><tr>");
+    for c in &cols {
+        html.push_str(&format!("<th>{}</th>", esc_h(c)));
+    }
+    html.push_str("</tr></thead><tbody>");
+    for it in items {
+        html.push_str("<tr>");
+        for c in &cols {
+            let v = it.get(c).map(value_to_str).unwrap_or_default();
+            html.push_str(&format!("<td>{}</td>", esc_h(&v)));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table>");
+    html
+}
+
+fn parse_rss_or_atom(xml: &str) -> Vec<Value> {
+    let tag = if xml.contains("<item>") || xml.contains("<item ") { "item" } else { "entry" };
+    let blocks = extract_css_selector(xml, tag, "html", "");
+    let mut items = Vec::new();
+    for b in blocks.into_iter().take(50) {
+        let title = extract_css_selector(&b, "title", "text", "").into_iter().next().unwrap_or_default();
+        let link_txt = extract_css_selector(&b, "link", "text", "").into_iter().next().unwrap_or_default();
+        let link = if link_txt.is_empty() {
+            extract_css_selector(&b, "link", "attribute", "href").into_iter().next().unwrap_or_default()
+        } else {
+            link_txt
+        };
+        let pub_date = extract_css_selector(&b, "pubDate", "text", "")
+            .into_iter()
+            .next()
+            .or_else(|| extract_css_selector(&b, "updated", "text", "").into_iter().next())
+            .unwrap_or_default();
+        let content = extract_css_selector(&b, "description", "text", "")
+            .into_iter()
+            .next()
+            .or_else(|| extract_css_selector(&b, "summary", "text", "").into_iter().next())
+            .unwrap_or_default();
+        let guid = extract_css_selector(&b, "guid", "text", "")
+            .into_iter()
+            .next()
+            .or_else(|| extract_css_selector(&b, "id", "text", "").into_iter().next())
+            .unwrap_or_default();
+        items.push(json!({
+            "title": title,
+            "link": link,
+            "pubDate": pub_date,
+            "contentSnippet": content,
+            "guid": guid
+        }));
+    }
+    items
+}
+
+fn xml_to_json(xml: &str) -> Value {
+    fn decode_entities(s: &str) -> String {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+    fn parse_node(src: &str, mut pos: usize) -> (Option<(String, Value)>, usize) {
+        while pos < src.len() {
+            let rest = &src[pos..];
+            let trimmed_off = rest.len() - rest.trim_start().len();
+            pos += trimmed_off;
+            if pos >= src.len() {
+                return (None, pos);
+            }
+            if src[pos..].starts_with("<?") {
+                pos = src[pos..].find("?>").map(|e| pos + e + 2).unwrap_or(src.len());
+                continue;
+            }
+            if src[pos..].starts_with("<!--") {
+                pos = src[pos..].find("-->").map(|e| pos + e + 3).unwrap_or(src.len());
+                continue;
+            }
+            if !src[pos..].starts_with('<') || src[pos..].starts_with("</") {
+                return (None, pos);
+            }
+            let Some(gt_rel) = src[pos..].find('>') else {
+                return (None, src.len());
+            };
+            let gt = pos + gt_rel;
+            let raw_tag = src[pos + 1..gt].trim();
+            let self_closing = raw_tag.ends_with('/');
+            let header = raw_tag.trim_end_matches('/').trim();
+            let tag_name = header.split_whitespace().next().unwrap_or("node").to_string();
+            pos = gt + 1;
+            if self_closing {
+                return (Some((tag_name, Value::String(String::new()))), pos);
+            }
+            let mut children = Map::new();
+            let mut text_acc = String::new();
+            while pos < src.len() {
+                if src[pos..].starts_with(&format!("</{tag_name}")) {
+                    pos = src[pos..].find('>').map(|e| pos + e + 1).unwrap_or(src.len());
+                    break;
+                }
+                if src[pos..].starts_with("<![CDATA[") {
+                    if let Some(ce) = src[pos..].find("]]>") {
+                        text_acc.push_str(&src[pos + 9..pos + ce]);
+                        pos += ce + 3;
+                        continue;
+                    }
+                }
+                if src[pos..].starts_with('<') && !src[pos..].starts_with("</") && !src[pos..].starts_with("<!--") {
+                    let (child, next_pos) = parse_node(src, pos);
+                    if let Some((ck, cv)) = child {
+                        match children.get_mut(&ck) {
+                            Some(Value::Array(arr)) => arr.push(cv),
+                            Some(existing) => {
+                                let prev = existing.clone();
+                                *existing = Value::Array(vec![prev, cv]);
+                            }
+                            None => {
+                                children.insert(ck, cv);
+                            }
+                        }
+                    }
+                    if next_pos <= pos { break; }
+                    pos = next_pos;
+                } else {
+                    let next_lt = src[pos..].find('<').map(|x| pos + x).unwrap_or(src.len());
+                    text_acc.push_str(&src[pos..next_lt]);
+                    pos = next_lt;
+                }
+            }
+            let val = if children.is_empty() {
+                Value::String(decode_entities(text_acc.trim()))
+            } else {
+                let t = text_acc.trim();
+                if !t.is_empty() {
+                    children.insert("_text".into(), Value::String(decode_entities(t)));
+                }
+                Value::Object(children)
+            };
+            return (Some((tag_name, val)), pos);
+        }
+        (None, pos)
+    }
+    let (res, _) = parse_node(xml, 0);
+    match res {
+        Some((k, v)) => json!({ k: v }),
+        None => json!({}),
+    }
+}
+
+fn json_to_xml(tag: &str, val: &Value) -> String {
+    let esc_x = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    match val {
+        Value::Object(map) => {
+            let inner: String = map.iter().map(|(k, v)| json_to_xml(k, v)).collect();
+            format!("<{tag}>{inner}</{tag}>")
+        }
+        Value::Array(arr) => arr.iter().map(|v| json_to_xml(tag, v)).collect(),
+        Value::Null => format!("<{tag}/>"),
+        other => format!("<{tag}>{}</{tag}>", esc_x(&value_to_str(other))),
+    }
+}
+
+fn markdown_to_html(md: &str) -> String {
+    fn inline_md(s: &str) -> String {
+        let mut res = s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        // Bold **x**
+        while let Some(a) = res.find("**") {
+            if let Some(b) = res[a + 2..].find("**") {
+                let inner = &res[a + 2..a + 2 + b];
+                res = format!("{}<strong>{}</strong>{}", &res[..a], inner, &res[a + 4 + b..]);
+            } else {
+                break;
+            }
+        }
+        // Inline code `x`
+        while let Some(a) = res.find('`') {
+            if let Some(b) = res[a + 1..].find('`') {
+                let inner = &res[a + 1..a + 1 + b];
+                res = format!("{}<code>{}</code>{}", &res[..a], inner, &res[a + 2 + b..]);
+            } else {
+                break;
+            }
+        }
+        res
+    }
+    let mut out = String::new();
+    let mut in_list = false;
+    for line in md.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if in_list {
+                out.push_str("</ul>");
+                in_list = false;
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            if !in_list {
+                out.push_str("<ul>");
+                in_list = true;
+            }
+            out.push_str(&format!("<li>{}</li>", inline_md(rest)));
+            continue;
+        }
+        if in_list {
+            out.push_str("</ul>");
+            in_list = false;
+        }
+        if let Some(h) = t.strip_prefix("### ") {
+            out.push_str(&format!("<h3>{}</h3>", inline_md(h)));
+        } else if let Some(h) = t.strip_prefix("## ") {
+            out.push_str(&format!("<h2>{}</h2>", inline_md(h)));
+        } else if let Some(h) = t.strip_prefix("# ") {
+            out.push_str(&format!("<h1>{}</h1>", inline_md(h)));
+        } else {
+            out.push_str(&format!("<p>{}</p>", inline_md(t)));
+        }
+    }
+    if in_list {
+        out.push_str("</ul>");
+    }
+    out
+}
+
+fn html_to_markdown(html: &str) -> String {
+    let mut s = html
+        .replace("<h1>", "# ")
+        .replace("</h1>", "\n\n")
+        .replace("<h2>", "## ")
+        .replace("</h2>", "\n\n")
+        .replace("<h3>", "### ")
+        .replace("</h3>", "\n\n")
+        .replace("<li>", "- ")
+        .replace("</li>", "\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("</p>", "\n\n")
+        .replace("<strong>", "**")
+        .replace("</strong>", "**");
+    s = strip_html_tags(&s);
+    s.trim().to_string()
+}
+
+fn parse_csv_line(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            fields.push(cur);
+            cur = String::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn parse_csv_records(text: &str, delim: char, header_row: bool) -> Vec<Value> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let headers: Vec<String> = if header_row {
+        parse_csv_line(lines[0], delim)
+    } else {
+        let count = parse_csv_line(lines[0], delim).len();
+        (0..count).map(|i| format!("col_{i}")).collect()
+    };
+    let start = if header_row { 1 } else { 0 };
+    lines[start..]
+        .iter()
+        .map(|l| {
+            let vals = parse_csv_line(l, delim);
+            let mut m = Map::new();
+            for (idx, h) in headers.iter().enumerate() {
+                m.insert(h.clone(), json!(vals.get(idx).cloned().unwrap_or_default()));
+            }
+            Value::Object(m)
+        })
+        .collect()
+}
+
+fn serialize_csv_records(items: &[Value], delim: char, header_row: bool) -> String {
+    let mut cols: Vec<String> = Vec::new();
+    for it in items {
+        if let Some(m) = it.as_object() {
+            for k in m.keys() {
+                if !cols.contains(k) {
+                    cols.push(k.clone());
+                }
+            }
+        }
+    }
+    let esc_cell = |v: &str| {
+        if v.contains(delim) || v.contains('"') || v.contains('\n') {
+            format!("\"{}\"", v.replace('"', "\"\""))
+        } else {
+            v.to_string()
+        }
+    };
+    let sep = delim.to_string();
+    let mut lines = Vec::new();
+    if header_row {
+        lines.push(cols.iter().map(|c| esc_cell(c)).collect::<Vec<_>>().join(&sep));
+    }
+    for it in items {
+        let row = cols
+            .iter()
+            .map(|c| esc_cell(&it.get(c).map(value_to_str).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join(&sep);
+        lines.push(row);
+    }
+    lines.join("\n")
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn build_stored_zip(filename: &str, data: &[u8]) -> Vec<u8> {
+    let fname = filename.as_bytes();
+    let crc = crc32_ieee(data);
+    let size = data.len() as u32;
+    let mut out = Vec::with_capacity(data.len() + fname.len() * 2 + 128);
+    // Local file header
+    out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(fname);
+    out.extend_from_slice(data);
+    let cd_offset = out.len() as u32;
+    // Central directory header
+    out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(fname);
+    let cd_size = (out.len() as u32) - cd_offset;
+    // End of central directory
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn extract_stored_zip(zip: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i + 30 <= zip.len() {
+        if &zip[i..i + 4] != b"PK\x03\x04" {
+            break;
+        }
+        let method = u16::from_le_bytes([zip[i + 8], zip[i + 9]]);
+        let csize = u32::from_le_bytes([zip[i + 18], zip[i + 19], zip[i + 20], zip[i + 21]]) as usize;
+        let flen = u16::from_le_bytes([zip[i + 26], zip[i + 27]]) as usize;
+        let xlen = u16::from_le_bytes([zip[i + 28], zip[i + 29]]) as usize;
+        let name_start = i + 30;
+        let data_start = name_start + flen + xlen;
+        if data_start + csize > zip.len() || method != 0 {
+            break;
+        }
+        let fname = String::from_utf8_lossy(&zip[name_start..name_start + flen]).to_string();
+        entries.push((fname, zip[data_start..data_start + csize].to_vec()));
+        i = data_start + csize;
+    }
+    if entries.is_empty() { None } else { Some(entries) }
+}
+
+async fn run_safe_shell_command(cmd_line: &str) -> anyhow::Result<Value> {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Execute Command: Kein Befehl angegeben");
+    }
+    if [";", "&&", "||", "|", ">", "<", "$(", "`", "\n", "\r"].iter().any(|tok| trimmed.contains(tok)) {
+        anyhow::bail!("Sicherheitssperre: Shell-Operatoren sind in Execute Command nicht erlaubt");
+    }
+    let parts: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
+    let prog = parts[0].as_str();
+    if !matches!(prog, "date" | "uname" | "uptime" | "df" | "free" | "whoami" | "pwd" | "echo" | "hostname") {
+        anyhow::bail!("Sicherheitssperre: Befehl '{}' ist nicht freigegeben (erlaubt: date, uname, uptime, df, free, whoami, pwd, echo, hostname)", prog);
+    }
+    let args = parts[1..].to_vec();
+    let prog_owned = prog.to_string();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let output = std::process::Command::new(&prog_owned).args(&args).output()?;
+        Ok(json!({
+            "stdout": String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            "stderr": String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            "exitCode": output.status.code().unwrap_or(-1)
+        }))
+    })
+    .await?
 }
 
 // =========================================================================
@@ -2893,7 +4643,7 @@ pub async fn retry_execution_handler(State(state): State<AppState>, Path(id): Pa
         let data: Value = serde_json::from_str(&dstr).unwrap_or_else(|_| json!({}));
         (wf_id, data.get("triggerPayload").cloned().unwrap_or(Value::Null))
     };
-    match execute_workflow_with_depth(&state.db, &wf_id, payload, None, 0, Some(&id)).await {
+    match execute_workflow_with_depth(&state.db, &wf_id, payload, None, 0, Some(&id), None).await {
         Ok(res) => (StatusCode::OK, Json(res)),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
     }
@@ -3247,6 +4997,45 @@ pub async fn webhook_waiting_handler(
     body: Option<Json<Value>>,
 ) -> impl IntoResponse {
     let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({"resumed": true}));
+    let waiting_row: Option<(String, String, String)> = {
+        let conn = state.db.lock_conn();
+        conn.query_row(
+            "SELECT workflow_id, node_name, resume_payload_json FROM n8n_waiting_executions WHERE execution_id = ?1",
+            [&exec_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+
+    if let Some((wf_id, wait_node, blob_str)) = waiting_row {
+        {
+            let conn = state.db.lock_conn();
+            let _ = conn.execute("DELETE FROM n8n_waiting_executions WHERE execution_id = ?1", [&exec_id]);
+        }
+        let blob: Value = serde_json::from_str(&blob_str).unwrap_or_else(|_| json!({}));
+        let saved_node_outputs: HashMap<String, Vec<Value>> = blob
+            .get("nodeOutputs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let saved_trace_steps: Vec<Value> = blob
+            .get("steps")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let rs = WaitResumeState {
+            exec_id: exec_id.clone(),
+            wait_node,
+            payload: payload.clone(),
+            saved_node_outputs,
+            saved_trace_steps,
+        };
+        return match execute_workflow_with_depth(&state.db, &wf_id, payload, None, 0, None, Some(rs)).await {
+            Ok(res) => (StatusCode::OK, Json(res)),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+        };
+    }
+
     let wf_id: Option<String> = {
         let conn = state.db.lock_conn();
         conn.query_row("SELECT workflow_id FROM n8n_executions WHERE id = ?1", [&exec_id], |r| r.get(0))
@@ -3255,7 +5044,7 @@ pub async fn webhook_waiting_handler(
             .flatten()
     };
     let Some(wf_id) = wf_id else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "Wartende Ausfuehrung nicht gefunden"})));
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "Wartende Ausführung nicht gefunden"})));
     };
     match execute_workflow_by_id(&state.db, &wf_id, payload, None).await {
         Ok(res) => (StatusCode::OK, Json(res)),

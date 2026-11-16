@@ -301,6 +301,16 @@ impl Vm {
             })
             .collect();
         let node_names: Vec<String> = node_outputs.keys().cloned().collect();
+        let wf_id = execution_meta
+            .get("workflowId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("conrad-os");
+        let wf_name = execution_meta
+            .get("workflowName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Conrad Workflow");
         let data_obj = json!({
             "input": wrapped_input,
             "inputs": [wrapped_input],
@@ -309,7 +319,7 @@ impl Vm {
             "vars": vars,
             "env": {},
             "execution": execution_meta,
-            "workflow": { "id": "conrad-os", "name": "Conrad Workflow" },
+            "workflow": { "id": wf_id, "name": wf_name },
         });
         let data_json = serde_json::to_string(&data_obj)?;
         let tz_lit = serde_json::to_string(&self.timezone)?;

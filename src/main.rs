@@ -163,13 +163,14 @@ async fn security_and_rate_limit_middleware(
 fn spawn_imap_sync_worker(db: Database) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
-        tracing::info!("📬 Hintergrund-Worker gestartet: E-Mail-Postfach-Sync (IMAP/Webhook Poller aktiv)");
+        tracing::info!("📬 Hintergrund-Worker gestartet: Postfach-Sync & Conrad Automation Scheduler (60s-Takt)");
         loop {
             interval.tick().await;
             if let Ok(imap_host) = std::env::var("IMAP_HOST") {
                 tracing::debug!("IMAP Poller prüft Postfach auf {}...", imap_host);
             }
             let _ = db.set_setting("last_imap_sync", &Utc::now().to_rfc3339());
+            n8n_engine::tick_schedule_triggers(&db).await;
         }
     });
 }
@@ -220,19 +221,21 @@ async fn main() -> anyhow::Result<()> {
         .route("/rest/companies", get(twenty::list_companies_handler).post(twenty::create_company_handler))
         .route("/rest/companies/:id", get(twenty::get_company_handler).patch(twenty::update_company_handler).delete(twenty::delete_company_handler))
         .route("/api/twenty/people", get(twenty::list_people_handler).post(twenty::create_person_handler))
-        .route("/api/twenty/people/:id", patch(twenty::update_person_handler).delete(twenty::delete_person_handler))
+        .route("/api/twenty/people/:id", get(twenty::get_person_handler).patch(twenty::update_person_handler).delete(twenty::delete_person_handler))
         .route("/rest/people", get(twenty::list_people_handler).post(twenty::create_person_handler))
-        .route("/rest/people/:id", patch(twenty::update_person_handler).delete(twenty::delete_person_handler))
+        .route("/rest/people/:id", get(twenty::get_person_handler).patch(twenty::update_person_handler).delete(twenty::delete_person_handler))
         .route("/api/twenty/opportunities", get(twenty::list_opportunities_handler).post(twenty::create_opportunity_handler))
-        .route("/api/twenty/opportunities/:id", patch(twenty::update_opportunity_handler).delete(twenty::delete_opportunity_handler))
+        .route("/api/twenty/opportunities/:id", get(twenty::get_opportunity_handler).patch(twenty::update_opportunity_handler).delete(twenty::delete_opportunity_handler))
         .route("/rest/opportunities", get(twenty::list_opportunities_handler).post(twenty::create_opportunity_handler))
-        .route("/rest/opportunities/:id", patch(twenty::update_opportunity_handler).delete(twenty::delete_opportunity_handler))
+        .route("/rest/opportunities/:id", get(twenty::get_opportunity_handler).patch(twenty::update_opportunity_handler).delete(twenty::delete_opportunity_handler))
         .route("/api/twenty/notes", get(twenty::list_notes_handler).post(twenty::create_note_handler))
-        .route("/api/twenty/notes/:id", patch(twenty::update_note_handler).delete(twenty::delete_note_handler))
+        .route("/api/twenty/notes/:id", get(twenty::get_note_handler).patch(twenty::update_note_handler).delete(twenty::delete_note_handler))
         .route("/rest/notes", get(twenty::list_notes_handler).post(twenty::create_note_handler))
+        .route("/rest/notes/:id", get(twenty::get_note_handler).patch(twenty::update_note_handler).delete(twenty::delete_note_handler))
         .route("/api/twenty/tasks", get(twenty::list_tasks_handler).post(twenty::create_task_handler))
-        .route("/api/twenty/tasks/:id", patch(twenty::update_task_handler).delete(twenty::delete_task_handler))
+        .route("/api/twenty/tasks/:id", get(twenty::get_task_handler).patch(twenty::update_task_handler).delete(twenty::delete_task_handler))
         .route("/rest/tasks", get(twenty::list_tasks_handler).post(twenty::create_task_handler))
+        .route("/rest/tasks/:id", get(twenty::get_task_handler).patch(twenty::update_task_handler).delete(twenty::delete_task_handler))
         // Twenty Metadata Engine, Views, Favorites, Webhooks, API Keys & Bulk/CSV Operations
         .route("/api/twenty/metadata/fields", post(twenty::create_metadata_field_handler))
         .route("/api/twenty/metadata/fields/:id", delete(twenty::delete_metadata_field_handler))

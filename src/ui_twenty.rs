@@ -321,11 +321,11 @@ table.t-grid tbody tr:hover .t-open-hover, .t-open-hover:focus { opacity: 1; }
 }
 
 /* Field Pills */
-.t-link-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.t-link-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; overflow: hidden; }
 .t-link-pill {
-  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 6px;
+  display: inline-block; max-width: 100%; padding: 1px 6px; vertical-align: middle;
   border-radius: 4px; background: var(--t-bg-tertiary); border: 1px solid var(--t-border);
-  color: var(--t-text-secondary); font-size: 12px; overflow: hidden; text-overflow: ellipsis;
+  color: var(--t-text-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .t-link-ext {
   opacity: 0; color: var(--t-text-tertiary); font-size: 11px; padding: 1px 3px; border-radius: 3px;
@@ -334,7 +334,8 @@ td:hover .t-link-ext { opacity: 1; }
 .t-link-ext:hover { color: var(--t-text-primary); background: var(--t-bg-hover); }
 .t-tag {
   display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 4px;
-  font-size: 11.5px; font-weight: 500; line-height: 18px;
+  font-size: 11.5px; font-weight: 500; line-height: 18px; white-space: nowrap;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
 .t-tag-gray { background: var(--t-bg-tertiary); color: var(--t-text-secondary); }
 .t-tag-green { background: var(--t-green-soft); color: var(--t-green); }
@@ -1052,6 +1053,28 @@ function fmtEur(v) {
 function fmtDate(iso) {
   if (!iso) return '—';
   return String(iso).slice(0, 10);
+}
+const TIMELINE_EVENT_LABELS = {
+  'company.created': 'Firma erstellt',
+  'person.created': 'Kontakt hinzugefügt',
+  'opportunity.created': 'Deal erstellt',
+  'task.created': 'Aufgabe erstellt',
+  'note.created': 'Notiz hinzugefügt'
+};
+function fmtTimelineEvent(ev) {
+  const label = TIMELINE_EVENT_LABELS[ev?.name] || ev?.name || 'Ereignis';
+  let detail = ev?.details ?? '';
+  if (typeof detail === 'string') {
+    const t = detail.trim();
+    if (t.startsWith('{') || t.startsWith('[')) {
+      try { detail = JSON.parse(t); } catch (_) {}
+    }
+  }
+  if (detail && typeof detail === 'object') {
+    detail = detail.summary || detail.title || detail.name || detail.description || '';
+  }
+  const s = String(detail || '').trim();
+  return { label, detail: s.startsWith('{') ? '' : s };
 }
 function colorFor(seed) {
   let h = 0; const s = String(seed || 'A');
@@ -2859,7 +2882,7 @@ function renderRecordDrawer() {
       </div>
       <div style="font-weight:600;font-size:12px;color:var(--t-text-secondary);">Aktivitäten &amp; Notizen</div>
       ${(tl.notes||[]).slice(0,5).map(n => `<div class="t-bubble"><strong>${esc(n.title)}</strong><div style="margin-top:3px;color:var(--t-text-secondary);">${esc((n.bodyMarkdown||'').slice(0,220))}</div></div>`).join('') || ''}
-      ${(tl.events||[]).slice(0,8).map(ev => `<div style="font-size:12px;padding:6px 0;border-bottom:1px solid var(--t-border);display:flex;justify-content:space-between;gap:8px;"><span>${esc(ev.name)} · <span style="color:var(--t-text-secondary);">${esc(ev.details||'')}</span></span><span style="color:var(--t-text-tertiary);flex-shrink:0;">${fmtDate(ev.happensAt)}</span></div>`).join('') || (!tl.notes?.length ? '<div style="color:var(--t-text-tertiary);font-size:12px;">Noch keine Zeitleisten-Einträge.</div>' : '')}
+      ${(tl.events||[]).slice(0,8).map(ev => { const fe = fmtTimelineEvent(ev); return `<div style="font-size:12px;padding:6px 0;border-bottom:1px solid var(--t-border);display:flex;justify-content:space-between;gap:8px;"><span>${esc(fe.label)}${fe.detail ? ` · <span style="color:var(--t-text-secondary);">${esc(fe.detail)}</span>` : ''}</span><span style="color:var(--t-text-tertiary);flex-shrink:0;">${fmtDate(ev.happensAt)}</span></div>`; }).join('') || (!tl.notes?.length ? '<div style="color:var(--t-text-tertiary);font-size:12px;">Noch keine Zeitleisten-Einträge.</div>' : '')}
     `;
   } else if (state.rdTab === 'tasks') {
     tabHtml = `
@@ -3332,7 +3355,7 @@ async function sendAi() {
     });
     const d = await r.json();
     const calls = (d.toolCalls || []).map(c => `<span class="t-tag t-tag-blue mono">${esc(c.name)}</span>`).join(' ');
-    wait.innerHTML = `<div style="margin-bottom:5px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;"><span class="t-tag t-tag-gray">⚡ Conrad KI Engine</span><span class="t-tag t-tag-gray">${d.elapsedMs || 0}ms</span>${calls}</div><div>${esc(d.reply || JSON.stringify(d))}</div>`;
+    wait.innerHTML = `<div style="margin-bottom:5px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;"><span class="t-tag t-tag-gray">⚡ Conrad KI Engine</span><span class="t-tag t-tag-gray">${d.elapsedMs || 0}ms</span>${calls}</div><div style="white-space:pre-wrap;line-height:1.45;">${esc(d.reply || JSON.stringify(d))}</div>`;
     msgs.scrollTop = msgs.scrollHeight;
     if ((d.toolCalls || []).length) { loadStats(); loadCurrentView(); }
   } catch (e) { wait.textContent = 'Fehler: ' + e; }

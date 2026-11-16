@@ -22,11 +22,18 @@ pub fn render_n8n_studio_html() -> &'static str {
   --n8n-blue: #4078f2;
   --n8n-select: #5b60e8;
   --n8n-select-ring: rgba(91, 96, 232, 0.16);
-  --n8n-sidebar-bg: #242529;
-  --n8n-sidebar-border: #34353b;
-  --n8n-sidebar-hover: #323339;
-  --n8n-sidebar-active: #3c3d45;
-  --n8n-sidebar-text: #d4d4d8;
+  --n8n-sidebar-bg: #f9f9fb;
+  --n8n-sidebar-border: #e2e4ea;
+  --n8n-sidebar-hover: #f1f2f6;
+  --n8n-sidebar-active: #e8eaef;
+  --n8n-sidebar-text: #374151;
+  --n8n-sidebar-text-strong: #1f2329;
+  --n8n-sidebar-muted: #6b7280;
+  --n8n-create-bg: #ffffff;
+  --n8n-create-border: #d5d8e2;
+  --n8n-create-color: #1f2329;
+  --n8n-badge-bg: #e5e7eb;
+  --n8n-badge-color: #374151;
   --n8n-header-bg: #ffffff;
   --n8n-canvas-bg: #f4f5f7;
   --n8n-canvas-dot: #cfd4df;
@@ -43,6 +50,18 @@ pub fn render_n8n_studio_html() -> &'static str {
   --n8n-shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.18);
 }
 html.dark {
+  --n8n-sidebar-bg: #242529;
+  --n8n-sidebar-border: #34353b;
+  --n8n-sidebar-hover: #323339;
+  --n8n-sidebar-active: #3c3d45;
+  --n8n-sidebar-text: #d4d4d8;
+  --n8n-sidebar-text-strong: #ffffff;
+  --n8n-sidebar-muted: #9ca3af;
+  --n8n-create-bg: #303137;
+  --n8n-create-border: #484951;
+  --n8n-create-color: #ffffff;
+  --n8n-badge-bg: #3f3f46;
+  --n8n-badge-color: #e4e4e7;
   --n8n-header-bg: #222326;
   --n8n-canvas-bg: #1c1c1f;
   --n8n-canvas-dot: #34343a;
@@ -81,20 +100,20 @@ a { color: inherit; text-decoration: none; }
   height: 52px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
   border-bottom: 1px solid var(--n8n-sidebar-border);
 }
-.n8n-brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; color: #fff; cursor: pointer; min-width: 0; }
+.n8n-brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; color: var(--n8n-sidebar-text-strong); cursor: pointer; min-width: 0; }
 .n8n-nav-btn-icon {
   width: 26px; height: 26px; border-radius: 5px; border: none; background: transparent;
-  color: #a1a1aa; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  color: var(--n8n-sidebar-muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
-.n8n-nav-btn-icon:hover { background: var(--n8n-sidebar-hover); color: #fff; }
+.n8n-nav-btn-icon:hover { background: var(--n8n-sidebar-hover); color: var(--n8n-sidebar-text-strong); }
 
 .n8n-create-wrap { padding: 10px 10px 6px; }
 .n8n-create-btn {
-  width: 100%; height: 32px; border-radius: 6px; border: 1px solid #484951;
-  background: #303137; color: #ffffff; font-weight: 600; font-size: 12.5px; cursor: pointer;
+  width: 100%; height: 32px; border-radius: 6px; border: 1px solid var(--n8n-create-border);
+  background: var(--n8n-create-bg); color: var(--n8n-create-color); font-weight: 600; font-size: 12.5px; cursor: pointer;
   display: flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.12s;
 }
-.n8n-create-btn:hover { background: var(--n8n-coral); border-color: var(--n8n-coral); }
+.n8n-create-btn:hover { background: var(--n8n-coral); border-color: var(--n8n-coral); color: #ffffff; }
 
 .n8n-nav-list { flex: 1; overflow-y: auto; padding: 4px 8px; display: flex; flex-direction: column; gap: 2px; }
 .n8n-nav-item {
@@ -102,10 +121,10 @@ a { color: inherit; text-decoration: none; }
   color: var(--n8n-sidebar-text); font-size: 13px; font-weight: 500; cursor: pointer;
   display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; text-align: left;
 }
-.n8n-nav-item:hover { background: var(--n8n-sidebar-hover); color: #fff; }
-.n8n-nav-item.active { background: var(--n8n-sidebar-active); color: #fff; font-weight: 600; }
+.n8n-nav-item:hover { background: var(--n8n-sidebar-hover); color: var(--n8n-sidebar-text-strong); }
+.n8n-nav-item.active { background: var(--n8n-sidebar-active); color: var(--n8n-sidebar-text-strong); font-weight: 600; }
 .n8n-nav-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.nav-badge { font-size: 10.5px; background: #3f3f46; color: #e4e4e7; padding: 1px 6px; border-radius: 99px; }
+.nav-badge { font-size: 10.5px; background: var(--n8n-badge-bg); color: var(--n8n-badge-color); padding: 1px 6px; border-radius: 99px; }
 
 .n8n-nav-foot {
   padding: 8px; border-top: 1px solid var(--n8n-sidebar-border);
@@ -134,7 +153,7 @@ a { color: inherit; text-decoration: none; }
 }
 .n8n-crumb-btn:hover { background: var(--n8n-subtle-bg); color: var(--n8n-text-1); }
 .n8n-title-inp {
-  min-width: 140px; flex: 0 1 260px; max-width: 260px; border: 1px solid transparent; border-radius: 5px;
+  min-width: 90px; flex: 0 1 210px; max-width: 220px; border: 1px solid transparent; border-radius: 5px;
   background: transparent; font-weight: 600; font-size: 13.5px; padding: 4px 7px; outline: none;
   text-overflow: ellipsis; overflow: hidden;
 }
@@ -594,8 +613,8 @@ html.dark .n8n-test-bar { background: rgba(34,35,38,0.9); }
       <div class="n8n-user-row">
         <span class="n8n-avatar">MC</span>
         <div class="nav-txt" style="min-width:0;">
-          <div style="font-size:12px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Demo-Admin</div>
-          <div style="font-size:10.5px;color:#9ca3af;">Conrad KI Engine · Aktiv</div>
+          <div style="font-size:12px;font-weight:600;color:var(--n8n-sidebar-text-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Demo-Admin</div>
+          <div style="font-size:10.5px;color:var(--n8n-sidebar-muted);">Conrad KI Engine · Aktiv</div>
         </div>
       </div>
     </div>
@@ -614,8 +633,8 @@ html.dark .n8n-test-bar { background: rgba(34,35,38,0.9); }
         <span class="n8n-hide-sm" id="wfSlashSep" style="color:var(--n8n-text-3);flex-shrink:0;">/</span>
         <div class="n8n-title-wrap" id="wfTitleWrap">
           <input class="n8n-title-inp" id="wfTitleInp" value="Workflow" onchange="renameWorkflow(this.value)">
-          <div class="n8n-hide-sm" id="wfTagsWrap" style="display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden;flex-shrink:1;"></div>
-          <button class="n8n-tag-pill n8n-hide-sm" id="wfAddTagBtn" onclick="promptAddTag()">+ Tag</button>
+          <div class="n8n-hide-sm" id="wfTagsWrap" style="display:flex;align-items:center;gap:4px;min-width:0;overflow:visible;flex-shrink:0;white-space:nowrap;"></div>
+          <button class="n8n-tag-pill n8n-hide-sm" id="wfAddTagBtn" style="flex-shrink:0;white-space:nowrap;" onclick="promptAddTag()">+ Tag</button>
         </div>
       </div>
 
@@ -979,6 +998,37 @@ const st = {
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function toast(msg) { const el = document.getElementById('n8nToast'); el.textContent = msg; el.classList.add('show'); clearTimeout(window._tTmr); window._tTmr = setTimeout(() => el.classList.remove('show'), 2200); }
+function formatCredentialFields(data) {
+  const entries = Object.entries(data || {});
+  if (!entries.length) return '<span style="font-size:11.5px;color:var(--n8n-text-3);">Keine Felder hinterlegt</span>';
+  return entries.map(([k, v]) => {
+    const isSecret = typeof v === 'string' && v.startsWith('__n8n_BLANK_VALUE_');
+    const val = isSecret ? '••••••••' : (v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''));
+    return `<span class="n8n-tag-pill mono" style="font-size:11px;">${esc(k)}: ${esc(val)}</span>`;
+  }).join(' ');
+}
+async function copyTextValue(val, msg) {
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+      ok = true;
+    }
+  } catch (_) {}
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      ta.remove();
+    } catch (_) {}
+  }
+  toast(ok ? (msg || 'In Zwischenablage kopiert') : 'Kopieren fehlgeschlagen');
+}
 const CAT_COLORS = { Trigger: '#ff6d5a', 'KI & LangChain': '#7c3aed', Kern: '#2563eb', Datenverarbeitung: '#0d9488', Datenfluss: '#6366f1', Integrationen: '#059669', 'Dateien & Krypto': '#d97706' };
 
 function makeNodeSvg(color, glyph) {
@@ -1347,7 +1397,7 @@ async function renderSectionPage(sec) {
         ${(st.savedCredentials || []).map(cr => `<div class="n8n-wf-card" style="cursor:default;">
           <div>
             <strong>${esc(cr.name)}</strong> <span class="n8n-tag-pill mono">${esc(cr.type)}</span> <span class="n8n-tag-pill" style="color:var(--n8n-green);">${esc(cr.cipherFormat || 'AES-256-CBC')}</span>
-            <div class="mono" style="font-size:11px;color:var(--n8n-text-3);margin-top:4px;">${esc(JSON.stringify(cr.data || {}))}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">${formatCredentialFields(cr.data)}</div>
           </div>
           <div style="display:flex;gap:6px;">
             <button class="n8n-btn" onclick="testSavedCredential('${esc(cr.type)}')">Testen</button>
@@ -2846,11 +2896,25 @@ function renderNdvInput() {
   if (isTrigger(n.type)) {
     if (sel) sel.style.display = 'none';
     const wp = n.parameters?.path || wfWebhookPath(st.currentWf) || st.currentWf.id;
-    const url = `${window.location.origin}/webhook/${wp}`;
+    const prodUrl = `${window.location.origin}/webhook/${wp}`;
+    const testUrl = `${window.location.origin}/webhook-test/${wp}`;
     body.innerHTML = `
-      <div><span class="n8n-field-lbl">Webhook-URL</span><input class="n8n-input mono" readonly value="${esc(url)}" onclick="this.select()"></div>
+      <div>
+        <span class="n8n-field-lbl">Produktions-URL</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input class="n8n-input mono" readonly value="${esc(prodUrl)}" onclick="this.select()" style="flex:1;min-width:0;">
+          <button type="button" class="n8n-btn" onclick="copyTextValue(this.previousElementSibling.value,'Produktions-URL kopiert')">Kopieren</button>
+        </div>
+      </div>
+      <div>
+        <span class="n8n-field-lbl">Test-URL</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input class="n8n-input mono" readonly value="${esc(testUrl)}" onclick="this.select()" style="flex:1;min-width:0;">
+          <button type="button" class="n8n-btn" onclick="copyTextValue(this.previousElementSibling.value,'Test-URL kopiert')">Kopieren</button>
+        </div>
+      </div>
       <div><span class="n8n-field-lbl">Testdaten (JSON)</span><textarea id="ndvTrigPayload" class="n8n-code-ed mono" rows="8" onchange="document.getElementById('globalPayloadInput').value=this.value">${esc(document.getElementById('globalPayloadInput').value)}</textarea></div>
-      <div style="font-size:11.5px;color:var(--n8n-text-3);">cURL:&nbsp;<code class="mono" style="margin-left:4px;background:var(--n8n-subtle-bg);padding:2px 6px;border-radius:4px;">curl -X POST ${esc(url)} -d '{"message":"Hallo"}'</code></div>
+      <div style="font-size:11.5px;color:var(--n8n-text-3);">cURL:&nbsp;<code class="mono" style="margin-left:4px;background:var(--n8n-subtle-bg);padding:2px 6px;border-radius:4px;">curl -X POST ${esc(prodUrl)} -d '{"message":"Hallo"}'</code></div>
     `;
   } else {
     const preds = findPredecessors(n.name);
