@@ -1,5 +1,22 @@
 # 🦀 Conrad OS — 1:1 Twenty CRM & n8n Engine in Pure Rust + Tiny-AI
 
+[![Rust](https://img.shields.io/badge/Rust-Pure_Rust_Binary_(~14MB)-orange.svg)](Cargo.toml)
+[![RAM](https://img.shields.io/badge/Runtime_RAM-~21.3_MB_VmRSS-brightgreen.svg)](#)
+[![Database](https://img.shields.io/badge/Database-SQLite_WAL-blue.svg)](#)
+[![Local AI](https://img.shields.io/badge/Local_AI-Ollama_Tiny--Models-purple.svg)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+## English Summary
+
+**Replaces a €5,000/month cloud SaaS stack (CRM + Workflow Automation + Cloud LLMs + Managed Postgres) with a single <€20/month server in 100% Pure Rust.**
+
+- **Single Static Binary (`conrad-crm`, ~14 MB):** Runs at **~21.3 MB VmRSS RAM** with **SQLite WAL** (`conrad_os.db`) and local fine-tuned **Tiny-AI models** (`0.6B ORPO`, `270M Gemma`, `1.2B LFM2.5`, `1.7B ORPO`) via Ollama (`127.0.0.1:11434`).
+- **1:1 Twenty CRM in Pure Rust (`/twenty`, `/graphql`, `/api/twenty/*`):** Spreadsheet `RecordTable` with inline editing & aggregates, Drag-&-Drop Kanban, `⌘K` global search, `⌘J` autonomous CRM copilot with tool calling, and interactive GraphQL Playground.
+- **1:1 n8n DAG Workflow Engine & Visual Editor (`/n8n`, `/api/n8n/*`, `/webhook-rust/*`):** 29 native Rust node types, 58 production workflows, dot-grid canvas, and 3-column node debug modal (`▶ Test step`).
+- **Quickstart:** `cargo build --release && ./target/release/conrad-crm` · Tests: `cargo test`.
+
+---
+
 **5.000 €/Monat Cloud- & SaaS-Stack ersetzt durch einen <20 €/Monat Server in 100 % Pure Rust.**  
 Single Static Binary (`conrad-crm`, ~`14 MB`), **~`21,3 MB` VmRSS RAM** im laufenden Betrieb, **SQLite WAL** und nachtrainierte lokale **Tiny-AI-Modelle** (`conrad-n8n-agent:0.6b`, `conrad-gemma:270m`, `conrad-lfm2:1.2b`, `conrad-n8n-agent:1.7b`) via Ollama (`127.0.0.1:11434`).
 
