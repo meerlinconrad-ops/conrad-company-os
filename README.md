@@ -1,5 +1,6 @@
 # 🦀 Conrad OS — 1:1 Twenty CRM & n8n Engine in Pure Rust + Tiny-AI
 
+[![CI](https://github.com/meerlinconrad-ops/conrad-company-os/actions/workflows/ci.yml/badge.svg)](https://github.com/meerlinconrad-ops/conrad-company-os/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Pure_Rust_Binary_(~14MB)-orange.svg)](Cargo.toml)
 [![RAM](https://img.shields.io/badge/Runtime_RAM-~21.3_MB_VmRSS-brightgreen.svg)](#)
 [![Database](https://img.shields.io/badge/Database-SQLite_WAL-blue.svg)](#)
